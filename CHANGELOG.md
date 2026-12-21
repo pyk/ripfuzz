@@ -18,6 +18,10 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Fixed
 
+- Solc installation is serialized and publishes binaries atomically, so
+  concurrent compilations no longer fail with `Text file busy` on a fresh
+  checkout.
+
 ## [0.9.6] - 2026-09-11
 
 ### Added

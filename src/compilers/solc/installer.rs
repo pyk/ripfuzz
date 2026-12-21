@@ -3,12 +3,17 @@
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::info;
+
+/// Serializes solc installation within the process so concurrent compilations
+/// do not download and replace the same binary at once.
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 /// Ensures a `solc` binary for a given version is installed.
 #[derive(Clone, Debug)]
@@ -28,6 +33,9 @@ impl SolcInstaller {
     }
 
     pub fn ensure_installed(&self) -> Result<()> {
+        let _guard = INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let binary_path = self.binary_path();
 
         // 1. Reuse the binary when it is already installed.
@@ -92,25 +100,54 @@ impl SolcInstaller {
             self.version
         );
 
-        // 6. Save the binary and make it executable.
-        if let Some(parent) = binary_path.parent() {
-            fs::create_dir_all(parent).context("failed to create bin dir")?;
-        }
-
-        fs::write(&binary_path, &bytes)
-            .with_context(|| format!("failed to write {}", binary_path.display()))?;
-
-        #[cfg(unix)]
-        {
-            let mut perm = fs::metadata(&binary_path)?.permissions();
-            perm.set_mode(0o755);
-            fs::set_permissions(&binary_path, perm)?;
-        }
+        // 6. Save the binary atomically so concurrent compilations never
+        //    truncate an executable that another process is running.
+        write_binary(&binary_path, &bytes)?;
 
         info!("saved solc {} to {}", self.version, binary_path.display());
 
         Ok(())
     }
+}
+
+/// Writes `bytes` to `path` through a unique temporary file and atomic rename.
+fn write_binary(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
+    let path = path.as_ref();
+
+    // 1. Ensure the binary directory exists.
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).context("failed to create bin dir")?;
+    }
+
+    // 2. Write to a unique sibling temporary file so an existing executable is
+    //    never truncated in place.
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("solc");
+    let temp_path = path.with_file_name(format!(".{file_name}.{}.tmp", fastrand::u64(..)));
+
+    // 3. Make the temporary file executable before publishing it.
+    let result = (|| -> Result<()> {
+        fs::write(&temp_path, bytes)?;
+
+        #[cfg(unix)]
+        {
+            let mut perm = fs::metadata(&temp_path)?.permissions();
+            perm.set_mode(0o755);
+            fs::set_permissions(&temp_path, perm)?;
+        }
+
+        fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+
+    // 4. Remove the temporary file when any step fails.
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+
+    result.with_context(|| format!("failed to write {}", path.display()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,4 +175,58 @@ fn detect_platform() -> Result<String> {
         _ => bail!("unsupported platform {os}/{arch} for solc download"),
     };
     Ok(platform.to_owned())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn write_binary_replaces_a_running_executable() {
+        // 1. Copy a shell binary so the test can keep it executing while
+        //    replacing it.
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("solc-running");
+        fs::copy("/bin/sh", &binary).unwrap();
+        let ready = dir.path().join("ready");
+        let mut child = Command::new(&binary)
+            .arg("-c")
+            .arg("touch \"$READY\"; read _")
+            .env("READY", &ready)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // 2. Wait until the child is running the copied binary.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "child did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // 3. Replace the executing binary, which fails with ETXTBSY when the
+        //    destination is truncated in place.
+        let replacement = b"#!/bin/sh\nexit 0\n";
+        write_binary(&binary, replacement).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // 4. Assert the replacement is in place with executable permissions
+        //    and no temporary files remain.
+        assert_eq!(fs::read(&binary).unwrap(), replacement);
+        let mode = fs::metadata(&binary).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        let entries: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "solc-running" && name != "ready")
+            .collect();
+        assert_eq!(entries, Vec::<String>::new());
+    }
 }
