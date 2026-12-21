@@ -1,12 +1,26 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ripfuzz::compilers::solc::{Solc, SolcOutput};
+use ripfuzz::compilers::solc::{Solc, SolcInstaller, SolcOutput};
 use ripfuzz::config::Config;
 use ripfuzz::maxer::MaxHarness;
 use solc::abi::Item;
 
 const VERSION: &str = "0.8.36";
+
+/// Copies the repository solc binary into a temporary project root so tests
+/// focused on path resolution do not redownload the compiler.
+fn seed_solc_binary(root: &Path) {
+    SolcInstaller::new(VERSION).ensure_installed().unwrap();
+    let file_name = format!("solc-{VERSION}");
+    let bin_dir = root.join(".ripfuzz/bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::copy(
+        PathBuf::from(".ripfuzz/bin").join(&file_name),
+        bin_dir.join(file_name),
+    )
+    .unwrap();
+}
 
 /// Decode the compiled target contract's initcode from the solc output.
 fn initcode(solc_output: &SolcOutput) -> String {
@@ -246,6 +260,7 @@ fn with_root_resolves_relative_target_and_out() {
         tmp.path().join("HarnessWithNoImports.sol"),
     )
     .unwrap();
+    seed_solc_binary(tmp.path());
 
     Solc::new()
         .with_version(VERSION)
@@ -269,6 +284,60 @@ fn with_root_resolves_relative_target_and_out() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn with_root_installs_and_uses_solc_under_the_project_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Ensure the repository-root solc is available for the wrapper to
+    //    delegate to.
+    SolcInstaller::new(VERSION).ensure_installed().unwrap();
+    let real_solc = std::env::current_dir()
+        .unwrap()
+        .join(".ripfuzz/bin")
+        .join(format!("solc-{VERSION}"));
+
+    // 2. Copy the fixture into a temporary project root and install a wrapper
+    //    solc under the root that records its invocation.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::copy(
+        "fixtures/compilers/solc/HarnessWithNoImports.sol",
+        tmp.path().join("HarnessWithNoImports.sol"),
+    )
+    .unwrap();
+    let binary = tmp
+        .path()
+        .join(".ripfuzz/bin")
+        .join(format!("solc-{VERSION}"));
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    let marker = binary.parent().unwrap().join("invoked");
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\necho invoked > \"{}\"\nexec \"{}\" \"$@\"\n",
+            marker.display(),
+            real_solc.display()
+        ),
+    )
+    .unwrap();
+    let mut perm = fs::metadata(&binary).unwrap().permissions();
+    perm.set_mode(0o755);
+    fs::set_permissions(&binary, perm).unwrap();
+
+    // 3. Compile the fixture with the temporary project root.
+    let out = tmp.path().join("out");
+    Solc::new()
+        .with_version(VERSION)
+        .with_root(tmp.path())
+        .with_target("HarnessWithNoImports.sol")
+        .with_out(&out)
+        .compile()
+        .unwrap();
+
+    // 4. The root-local wrapper must have been executed.
+    assert_eq!(fs::read_to_string(&marker).unwrap_or_default(), "invoked\n");
+}
+
 #[test]
 fn compiles_harness_with_remappings() {
     let tmp = tempfile::tempdir().unwrap();
@@ -289,6 +358,7 @@ fn compiles_harness_with_remappings() {
         "pragma solidity ^0.8.36;\n\nimport {Support} from \"ripfuzz/Support.sol\";\n\ncontract Harness { Support public support; }",
     )
     .unwrap();
+    seed_solc_binary(tmp.path());
 
     Solc::new()
         .with_version(VERSION)
@@ -342,6 +412,7 @@ fn with_name_selects_the_harness_contract() {
         "pragma solidity 0.8.36;\n\ncontract Alpha {}\n\ncontract Beta {}",
     )
     .unwrap();
+    seed_solc_binary(tmp.path());
 
     let solc_output = Solc::new()
         .with_version(VERSION)
@@ -367,6 +438,7 @@ fn unknown_harness_name_fails_with_alternatives() {
         "pragma solidity 0.8.36;\n\ncontract Alpha {}\n\ncontract Beta {}",
     )
     .unwrap();
+    seed_solc_binary(tmp.path());
 
     let solc_output = Solc::new()
         .with_version(VERSION)
@@ -621,6 +693,7 @@ remappings = ["ripfuzz/=lib/ripfuzz/src/"]
         "pragma solidity ^0.8.36;\n\nimport {Support} from \"ripfuzz/Support.sol\";\n\ncontract Harness { Support public support; }",
     )
     .unwrap();
+    seed_solc_binary(tmp.path());
 
     Solc::new()
         .with_version(&config.solc.version)

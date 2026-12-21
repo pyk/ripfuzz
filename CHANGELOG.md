@@ -14,6 +14,10 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Fixed
 
+- Solc binaries now resolve and install under `{root}/.ripfuzz/bin`, so
+  `--root` keeps compiler downloads inside the selected project root instead of
+  the process working directory.
+
 ## [0.9.7] - 2026-12-21
 
 ### Added

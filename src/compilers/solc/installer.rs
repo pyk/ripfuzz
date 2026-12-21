@@ -19,17 +19,26 @@ static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone, Debug)]
 pub struct SolcInstaller {
     version: String,
+    root: PathBuf,
 }
 
 impl SolcInstaller {
     pub fn new(version: impl Into<String>) -> Self {
         Self {
             version: version.into(),
+            root: PathBuf::from("."),
         }
     }
 
+    pub fn with_root(mut self, root: impl AsRef<Path>) -> Self {
+        self.root = root.as_ref().to_path_buf();
+        self
+    }
+
     pub fn binary_path(&self) -> PathBuf {
-        PathBuf::from(".ripfuzz/bin").join(format!("solc-{}", self.version))
+        self.root
+            .join(".ripfuzz/bin")
+            .join(format!("solc-{}", self.version))
     }
 
     pub fn ensure_installed(&self) -> Result<()> {

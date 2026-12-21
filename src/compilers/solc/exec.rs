@@ -103,8 +103,8 @@ impl SolcExecutor {
             return Ok(cached);
         }
 
-        // 3. Ensure the solc binary is installed.
-        let installer = SolcInstaller::new(version);
+        // 3. Ensure the solc binary is installed under the project root.
+        let installer = SolcInstaller::new(version).with_root(&root);
         installer.ensure_installed()?;
 
         // 4. Resolve the installed binary path.
