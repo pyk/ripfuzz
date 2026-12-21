@@ -10,6 +10,10 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Added
 
+- `ripfuzz fetch` accepts `--config`, `--root`, `--quiet`, and `--log-level`,
+  matching the other commands. Relative config paths and installed dependencies
+  resolve against the selected project root.
+
 ### Changed
 
 ### Fixed

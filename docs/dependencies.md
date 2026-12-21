@@ -10,6 +10,9 @@ them into the project.
 ripfuzz fetch <name> <url>
 ```
 
+`--root` and `--config` select the project root and config file, matching the
+other commands. `--quiet` and `--log-level` control logging.
+
 For example, to fetch the ripfuzz standard library:
 
 ```bash
