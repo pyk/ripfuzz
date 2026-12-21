@@ -71,7 +71,7 @@ impl RateLimiter {
         loop {
             let result = inner
                 .state
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |packed| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |packed| {
                     let (last_refill_ms, tokens) = RateLimiterInner::unpack(packed);
                     let now_ms = inner.start.elapsed().as_millis() as u32;
                     let elapsed_ms = now_ms.wrapping_sub(last_refill_ms) as u64;
