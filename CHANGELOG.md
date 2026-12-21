@@ -10,11 +10,17 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Added
 
+### Changed
+
+### Fixed
+
+## [0.9.7] - 2026-12-21
+
+### Added
+
 - `ripfuzz fetch` accepts `--config`, `--root`, `--quiet`, and `--log-level`,
   matching the other commands. Relative config paths and installed dependencies
   resolve against the selected project root.
-
-### Changed
 
 ### Fixed
 
@@ -528,7 +534,8 @@ Initial public release
   `SharedCorpus`, `CorpusReplayer`, and `CoverageReporter` types for
   programmatic use
 
-[unreleased]: https://github.com/pyk/ripfuzz/compare/v0.9.6...HEAD
+[unreleased]: https://github.com/pyk/ripfuzz/compare/v0.9.7...HEAD
+[0.9.7]: https://github.com/pyk/ripfuzz/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/pyk/ripfuzz/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/pyk/ripfuzz/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/pyk/ripfuzz/compare/v0.9.3...v0.9.4
