@@ -1,0 +1,108 @@
+//! The statistics report must list every broken invariant as a first-class
+//! finding, including function-level reports emitted inside a handler call.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use ripfuzz::cli::test::Command;
+
+const HARNESS: &str =
+    "fixtures/tester/function-invariant-stats/HandlerOnlyHarness.sol:HandlerOnlyHarness";
+
+fn command(corpus_dir: &Path) -> Command {
+    Command {
+        harness: HARNESS.parse().unwrap(),
+        config: PathBuf::from("./ripfuzz.toml"),
+        root: PathBuf::from("."),
+        threads: 1,
+        max_fuzz_runs: 1000,
+        max_shrink_runs: 128,
+        max_calls: 4,
+        timeout: None,
+        max_failures: 8,
+        stop_on_revert: None,
+        stop_on_panic: None,
+        corpus_dir: corpus_dir.to_path_buf(),
+        quiet: true,
+        log_level: tracing::Level::INFO,
+    }
+}
+
+/// The stats files currently on disk, so one campaign's report can be
+/// identified by its difference.
+fn stats_files() -> BTreeSet<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(".ripfuzz/stats") else {
+        return BTreeSet::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect()
+}
+
+/// A handler-only `BrokenInvariantError` must appear in the top-level
+/// `broken_invariants` list with its level, source function, and trace path,
+/// and the metadata count must match the list length.
+#[test]
+fn function_level_invariant_is_reported_in_the_stats_list() {
+    let before = stats_files();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let broken = command(&tmp.path().join("corpus"))
+        .run()
+        .expect("campaign must complete");
+    assert_eq!(broken.len(), 1, "one broken invariant expected");
+    assert_eq!(broken[0].id(), "HAN-001");
+
+    let created: Vec<PathBuf> = stats_files().difference(&before).cloned().collect();
+    let reports: Vec<(PathBuf, serde_json::Value)> = created
+        .into_iter()
+        .filter_map(|path| {
+            let content = std::fs::read_to_string(&path).unwrap();
+            let report: serde_json::Value = serde_json::from_str(&content).unwrap();
+            (report["metadata"]["harness"] == "HandlerOnlyHarness").then_some((path, report))
+        })
+        .collect();
+    assert_eq!(reports.len(), 1, "one stats report expected");
+
+    let (stats_file, report) = &reports[0];
+    let entries = report["broken_invariants"]
+        .as_array()
+        .expect("broken_invariants must be a list");
+    let count = report["metadata"]["broken_invariants"]
+        .as_u64()
+        .expect("broken invariant count must be a number");
+    assert_eq!(entries.len() as u64, count, "count and list must agree");
+    assert_eq!(
+        report["system_invariants"],
+        serde_json::json!([]),
+        "the harness has no system invariants"
+    );
+    assert_eq!(
+        report.get("invariants"),
+        None,
+        "the old invariants field must be renamed"
+    );
+
+    let run_stem = stats_file.file_stem().unwrap().to_str().unwrap();
+    let trace_names: Vec<String> = std::fs::read_dir(".ripfuzz/traces")
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(run_stem))
+        .collect();
+    assert_eq!(trace_names.len(), 1, "one trace expected for the campaign");
+
+    assert_eq!(
+        entries[0],
+        serde_json::json!({
+            "id": "HAN-001",
+            "description": "total reached 10",
+            "level": "function",
+            "source": "increment",
+            "trace": format!(".ripfuzz/traces/{}", trace_names[0]),
+        })
+    );
+}

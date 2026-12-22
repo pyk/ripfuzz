@@ -194,9 +194,12 @@ What to look at:
   per run to `.ripfuzz/coverage` at the end of the run.
 - **Run id**: the log file, traces, coverage report, and statistics of one
   campaign share their filename stem, so every file of a run is grouped by its id.
-- **Fuzzing statistics**: per-handler and per-invariant call counts, wall time
-  min/max/avg, RPC cache usage, and reverts grouped by kind with each kind
-  holding its own data, written to `.ripfuzz/stats` at the end of the run.
+- **Fuzzing statistics**: per-handler and per-system-invariant call counts,
+  wall time min/max/avg, RPC cache usage, and reverts grouped by kind with each
+  kind holding its own data, written to `.ripfuzz/stats` at the end of the run.
+  The report lists every broken invariant with its id, description, level
+  (`function` or `system`), source function, and trace path. The list length
+  matches `metadata.broken_invariants`.
 - **Log file**: full campaign log under `.ripfuzz/logs`.
 - **Corpus**: interesting sequences persist between campaigns, so the next run
   starts from known paths instead of rediscovering them.

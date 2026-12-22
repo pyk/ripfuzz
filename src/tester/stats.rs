@@ -8,7 +8,8 @@
 //! use ripfuzz::tester::{SharedStats, Stats, StatsMetadata, StatsWriter};
 //!
 //! # let handlers_stats = Vec::new();
-//! # let invariants_stats = Vec::new();
+//! # let system_invariants_stats = Vec::new();
+//! # let broken_invariants_stats = Vec::new();
 //! # let metadata = StatsMetadata {
 //! #     harness: String::new(), address: String::new(), chain_id: 0, seed: 0,
 //! #     threads: 0, max_runs: 0, max_calls: 0, timeout_secs: None,
@@ -19,7 +20,8 @@
 //! let stats = Stats::new()
 //!     .with_metadata(metadata)
 //!     .with_handlers_stats(handlers_stats)
-//!     .with_invariants_stats(invariants_stats);
+//!     .with_system_invariants_stats(system_invariants_stats)
+//!     .with_broken_invariants_stats(broken_invariants_stats);
 //! let path = StatsWriter::new()
 //!     .with_root(std::path::Path::new("."))
 //!     .with_stats(stats)
@@ -43,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use crate::cli::RunId;
 use crate::compilers::solc::SolcOutput;
 use crate::evm::TransactionResult;
+use crate::tester::{BrokenInvariant, BrokenInvariantLevel, StopOnPanic, StopOnRevert};
 
 alloy_sol_types::sol! {
     error Error(string message);
@@ -424,6 +427,90 @@ impl FunctionStats {
     }
 }
 
+/// The kind of a stop-on-revert or stop-on-panic finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FindingKind {
+    /// A `REVERT:` finding recorded by `--stop-on-revert`.
+    Revert,
+    /// A `PANIC:` finding recorded by `--stop-on-panic`.
+    Panic,
+}
+
+/// One finding in the top-level `broken_invariants` list.
+///
+/// Explicit `BrokenInvariantError` reports carry a `level` and a `source`,
+/// while stop findings carry their `kind` instead of a level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokenInvariantStats {
+    id: String,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level: Option<BrokenInvariantLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    trace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<FindingKind>,
+}
+
+impl BrokenInvariantStats {
+    /// Build the stats entry for one finding and its saved trace.
+    pub fn new(broken: &BrokenInvariant, trace: &Path) -> Self {
+        // 1. Keep the level for explicit broken invariant reports only.
+        let kind = if StopOnRevert::is_revert_finding(broken.id()) {
+            Some(FindingKind::Revert)
+        } else if StopOnPanic::is_panic_finding(broken.id()) {
+            Some(FindingKind::Panic)
+        } else {
+            None
+        };
+        let level = if kind.is_none() { broken.level() } else { None };
+
+        // 2. Copy the finding metadata and the saved trace path.
+        Self {
+            id: broken.id().to_owned(),
+            description: broken.description().to_owned(),
+            level,
+            source: broken.source().map(str::to_owned),
+            trace: trace.display().to_string(),
+            kind,
+        }
+    }
+
+    /// The broken invariant id or stop finding id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The broken invariant description.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// The broken invariant scope, when the finding is an explicit
+    /// `BrokenInvariantError` report.
+    pub fn level(&self) -> Option<BrokenInvariantLevel> {
+        self.level
+    }
+
+    /// The function that reported the finding.
+    pub fn source(&self) -> Option<&str> {
+        self.source.as_deref()
+    }
+
+    /// The saved execution trace path relative to the project root.
+    pub fn trace(&self) -> &str {
+        &self.trace
+    }
+
+    /// The stop finding kind, when the entry is a `REVERT:` or `PANIC:`
+    /// finding.
+    pub fn kind(&self) -> Option<FindingKind> {
+        self.kind
+    }
+}
+
 /// Campaign configuration and totals for a fuzzing statistics report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatsMetadata {
@@ -462,7 +549,8 @@ pub struct StatsMetadata {
 pub struct Stats {
     metadata: Option<StatsMetadata>,
     handlers: Vec<FunctionStats>,
-    invariants: Vec<FunctionStats>,
+    system_invariants: Vec<FunctionStats>,
+    broken_invariants: Vec<BrokenInvariantStats>,
 }
 
 impl Stats {
@@ -483,9 +571,18 @@ impl Stats {
         self
     }
 
-    /// Set the per-invariant statistics in harness order.
-    pub fn with_invariants_stats(mut self, invariants: Vec<FunctionStats>) -> Self {
-        self.invariants = invariants;
+    /// Set the per-system-invariant statistics in harness order.
+    pub fn with_system_invariants_stats(mut self, system_invariants: Vec<FunctionStats>) -> Self {
+        self.system_invariants = system_invariants;
+        self
+    }
+
+    /// Set the findings in discovery order.
+    pub fn with_broken_invariants_stats(
+        mut self,
+        broken_invariants: Vec<BrokenInvariantStats>,
+    ) -> Self {
+        self.broken_invariants = broken_invariants;
         self
     }
 
@@ -499,9 +596,14 @@ impl Stats {
         &self.handlers
     }
 
-    /// Per-invariant statistics in harness order.
-    pub fn invariants(&self) -> &[FunctionStats] {
-        &self.invariants
+    /// Per-system-invariant statistics in harness order.
+    pub fn system_invariants(&self) -> &[FunctionStats] {
+        &self.system_invariants
+    }
+
+    /// The findings in discovery order.
+    pub fn broken_invariants(&self) -> &[BrokenInvariantStats] {
+        &self.broken_invariants
     }
 }
 
@@ -1136,13 +1238,59 @@ mod tests {
         }
     }
 
+    fn broken() -> BrokenInvariantStats {
+        BrokenInvariantStats::new(
+            &BrokenInvariant::new()
+                .with_id("INV-001")
+                .with_description("total below zero")
+                .with_level(BrokenInvariantLevel::Function)
+                .with_source("deposit"),
+            Path::new(".ripfuzz/traces/run.log"),
+        )
+    }
+
+    #[test]
+    fn stats_entry_classifies_system_and_stop_findings() {
+        let trace = Path::new(".ripfuzz/traces/run.log");
+        let system = BrokenInvariant::new()
+            .with_id("INV-001")
+            .with_description("total below zero")
+            .with_level(BrokenInvariantLevel::System)
+            .with_source("invariant_total");
+        let entry = BrokenInvariantStats::new(&system, trace);
+
+        assert_eq!(entry.level(), Some(BrokenInvariantLevel::System));
+        assert_eq!(entry.source(), Some("invariant_total"));
+        assert_eq!(entry.kind(), None);
+        assert_eq!(entry.trace(), ".ripfuzz/traces/run.log");
+
+        let revert = BrokenInvariant::new()
+            .with_id("REVERT:0xdeadbeef")
+            .with_source("withdraw");
+        let entry = BrokenInvariantStats::new(&revert, trace);
+
+        assert_eq!(entry.level(), None);
+        assert_eq!(entry.source(), Some("withdraw"));
+        assert_eq!(entry.kind(), Some(FindingKind::Revert));
+
+        let panic = BrokenInvariant::new()
+            .with_id("PANIC:0x01")
+            .with_source("withdraw");
+        let entry = BrokenInvariantStats::new(&panic, trace);
+
+        assert_eq!(entry.level(), None);
+        assert_eq!(entry.source(), Some("withdraw"));
+        assert_eq!(entry.kind(), Some(FindingKind::Panic));
+    }
+
     #[test]
     fn writer_round_trips_report() {
         let dir = tempfile::tempdir().unwrap();
         let stats = Stats::new()
             .with_metadata(metadata())
             .with_handlers_stats(vec![entry()])
-            .with_invariants_stats(Vec::new());
+            .with_system_invariants_stats(Vec::new())
+            .with_broken_invariants_stats(vec![broken()]);
 
         let path = StatsWriter::new()
             .with_root(dir.path())

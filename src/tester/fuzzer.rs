@@ -50,8 +50,8 @@ use tracing::{error, info, warn};
 
 use crate::evm::{Chain, CoverageUpdate, SharedCoverage, Transaction, TransactionResult};
 use crate::tester::{
-    BrokenInvariant, Call, Corpus, Sequence, SharedBrokenInvariants, SharedStats, StopOnPanic,
-    StopOnRevert,
+    BrokenInvariant, BrokenInvariantLevel, Call, Corpus, Sequence, SharedBrokenInvariants,
+    SharedStats, StopOnPanic, StopOnRevert,
 };
 
 /// Interval between progress logs.
@@ -608,7 +608,9 @@ fn execute_sequence(
                 let broken = BrokenInvariant::new()
                     .with_calls(sequence_prefix)
                     .with_id(&report.id)
-                    .with_description(&report.description);
+                    .with_description(&report.description)
+                    .with_level(BrokenInvariantLevel::Function)
+                    .with_source(&call.function().name);
                 if execution.broken_invariants.try_add(&broken) {
                     info!("found broken invariant {}", broken.id());
                 }
@@ -624,7 +626,8 @@ fn execute_sequence(
             let sequence_prefix = Sequence::new(sequence.calls()[..=index].to_vec());
             let broken = BrokenInvariant::new()
                 .with_calls(sequence_prefix)
-                .with_id(&filter.finding_id(&exec.results[0]));
+                .with_id(&filter.finding_id(&exec.results[0]))
+                .with_source(&call.function().name);
             execution.broken_invariants.try_add(&broken);
             info!("stop on revert {}", broken.id());
             shared.request_stop();
@@ -638,7 +641,8 @@ fn execute_sequence(
             let sequence_prefix = Sequence::new(sequence.calls()[..=index].to_vec());
             let broken = BrokenInvariant::new()
                 .with_calls(sequence_prefix)
-                .with_id(&filter.finding_id(&exec.results[0]));
+                .with_id(&filter.finding_id(&exec.results[0]))
+                .with_source(&call.function().name);
             execution.broken_invariants.try_add(&broken);
             info!("stop on panic {}", broken.id());
             shared.request_stop();
@@ -679,7 +683,9 @@ fn execute_sequence(
                     let broken = BrokenInvariant::new()
                         .with_calls(sequence_prefix)
                         .with_id(&report.id)
-                        .with_description(&report.description);
+                        .with_description(&report.description)
+                        .with_level(BrokenInvariantLevel::System)
+                        .with_source(&function.name);
                     if execution.broken_invariants.try_add(&broken) {
                         info!("found broken invariant {}", broken.id());
                     }
@@ -697,7 +703,8 @@ fn execute_sequence(
                     let sequence_prefix = Sequence::new(calls);
                     let broken = BrokenInvariant::new()
                         .with_calls(sequence_prefix)
-                        .with_id(&filter.finding_id(&exec.results[idx]));
+                        .with_id(&filter.finding_id(&exec.results[idx]))
+                        .with_source(&function.name);
                     execution.broken_invariants.try_add(&broken);
                     info!("stop on revert {}", broken.id());
                     shared.request_stop();
@@ -716,7 +723,8 @@ fn execute_sequence(
                     let sequence_prefix = Sequence::new(calls);
                     let broken = BrokenInvariant::new()
                         .with_calls(sequence_prefix)
-                        .with_id(&filter.finding_id(&exec.results[idx]));
+                        .with_id(&filter.finding_id(&exec.results[idx]))
+                        .with_source(&function.name);
                     execution.broken_invariants.try_add(&broken);
                     info!("stop on panic {}", broken.id());
                     shared.request_stop();

@@ -12,7 +12,15 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Changed
 
+- `ripfuzz test` statistics rename the `invariants` array to
+  `system_invariants`, so the field only lists `invariant_*` functions.
+
 ### Fixed
+
+- `ripfuzz test` statistics now include a top-level `broken_invariants` list
+  with each finding's id, description, level, source function, and trace path.
+  Function-level `BrokenInvariantError` reports from handler calls are no
+  longer missing from the stats report.
 
 - Solc binaries now resolve and install under `{root}/.ripfuzz/bin`, so
   `--root` keeps compiler downloads inside the selected project root instead of

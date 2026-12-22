@@ -25,11 +25,22 @@ use alloy_primitives::Address;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use revm::primitives::Bytes;
+use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::cli::RunId;
 use crate::evm::{Chain, ExecutionTraceWriter, Trace, TraceContext, Transaction};
 use crate::tester::Sequence;
+
+/// The scope of a broken invariant report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrokenInvariantLevel {
+    /// Reported inside a handler call.
+    Function,
+    /// Reported by an `invariant_*` check.
+    System,
+}
 
 /// One broken invariant: the calls that reproduce it, ending with the
 /// reverting call, and the explicit metadata.
@@ -38,6 +49,8 @@ pub struct BrokenInvariant {
     sequence: Sequence,
     id: String,
     description: String,
+    level: Option<BrokenInvariantLevel>,
+    source: Option<String>,
 }
 
 impl BrokenInvariant {
@@ -65,6 +78,18 @@ impl BrokenInvariant {
         self
     }
 
+    /// Set the broken invariant scope.
+    pub fn with_level(mut self, level: BrokenInvariantLevel) -> Self {
+        self.level = Some(level);
+        self
+    }
+
+    /// Set the function that reported the broken invariant.
+    pub fn with_source(mut self, source: &str) -> Self {
+        self.source = Some(source.to_owned());
+        self
+    }
+
     /// The calls that reproduce the broken invariant, ending with the
     /// reverting call.
     pub fn sequence(&self) -> &Sequence {
@@ -79,6 +104,17 @@ impl BrokenInvariant {
     /// The broken invariant description.
     pub fn description(&self) -> &str {
         &self.description
+    }
+
+    /// The broken invariant scope, when the finding is an explicit
+    /// `BrokenInvariantError` report.
+    pub fn level(&self) -> Option<BrokenInvariantLevel> {
+        self.level
+    }
+
+    /// The function that reported the broken invariant.
+    pub fn source(&self) -> Option<&str> {
+        self.source.as_deref()
     }
 
     /// The human-readable reason, preferring description over id.
@@ -250,9 +286,9 @@ impl BrokenInvariantReporter {
         self
     }
 
-    /// Re-run the broken invariant on a traced chain clone and save its
-    /// execution trace.
-    pub fn report(&self, broken: &BrokenInvariant) -> Result<()> {
+    /// Re-run the broken invariant on a traced chain clone, save its
+    /// execution trace, and return the trace path relative to the root.
+    pub fn report(&self, broken: &BrokenInvariant) -> Result<PathBuf> {
         // 1. Require the execution context.
         let chain = self
             .chain
@@ -291,7 +327,7 @@ impl BrokenInvariantReporter {
             broken.id(),
             trace_file.display()
         );
-        Ok(())
+        Ok(trace_file)
     }
 
     /// Save an execution trace under `{root}/.ripfuzz/traces` and return its

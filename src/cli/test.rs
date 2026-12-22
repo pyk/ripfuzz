@@ -17,9 +17,9 @@ use crate::evm::{
 };
 use crate::logger::Logger;
 use crate::tester::{
-    BrokenInvariant, BrokenInvariantReporter, Corpus, ErrorResolver, Fuzzer, Replayer, RpcSummary,
-    SharedBrokenInvariants, Shrinker, Stats, StatsMetadata, StatsWriter, StopOnPanic, StopOnRevert,
-    TestHarness,
+    BrokenInvariant, BrokenInvariantReporter, BrokenInvariantStats, Corpus, ErrorResolver, Fuzzer,
+    Replayer, RpcSummary, SharedBrokenInvariants, Shrinker, Stats, StatsMetadata, StatsWriter,
+    StopOnPanic, StopOnRevert, TestHarness,
 };
 
 /// Find broken invariants.
@@ -290,8 +290,10 @@ impl Command {
             .with_address(address)
             .with_summary(test_harness.summary())
             .with_run_id(&run);
+        let mut broken_invariant_entries = Vec::with_capacity(broken_invariants.len());
         for broken in &broken_invariants {
-            reporter.report(broken)?;
+            let trace = reporter.report(broken)?;
+            broken_invariant_entries.push(BrokenInvariantStats::new(broken, &trace));
         }
 
         // 16. Run the summary function when no broken invariant was found so the
@@ -333,10 +335,10 @@ impl Command {
         //     Custom error selectors resolve to their Solidity names from
         //     the compilation output so reverts stay easy to debug.
         let mut handler_entries = output.stats.handler_stats(test_harness.handlers());
-        let mut invariant_entries = output.stats.invariant_stats(test_harness.invariants());
+        let mut system_invariant_entries = output.stats.invariant_stats(test_harness.invariants());
         let error_resolver = ErrorResolver::from_solc_output(&solc_output);
         error_resolver.resolve(&mut handler_entries);
-        error_resolver.resolve(&mut invariant_entries);
+        error_resolver.resolve(&mut system_invariant_entries);
         let metadata = StatsMetadata {
             harness: test_harness.id().name.clone(),
             address: address.to_string(),
@@ -349,7 +351,10 @@ impl Command {
             duration_secs: fuzz_duration.as_secs_f64(),
             total_sequences: output.runs,
             total_handler_calls: handler_entries.iter().map(|entry| entry.calls()).sum(),
-            total_invariant_checks: invariant_entries.iter().map(|entry| entry.calls()).sum(),
+            total_invariant_checks: system_invariant_entries
+                .iter()
+                .map(|entry| entry.calls())
+                .sum(),
             broken_invariants: broken_invariants.len(),
             rpc: RpcSummary::new()
                 .with_hits(
@@ -357,7 +362,7 @@ impl Command {
                         .iter()
                         .map(|entry| entry.rpc().hits())
                         .sum::<u64>()
-                        + invariant_entries
+                        + system_invariant_entries
                             .iter()
                             .map(|entry| entry.rpc().hits())
                             .sum::<u64>(),
@@ -367,7 +372,7 @@ impl Command {
                         .iter()
                         .map(|entry| entry.rpc().misses())
                         .sum::<u64>()
-                        + invariant_entries
+                        + system_invariant_entries
                             .iter()
                             .map(|entry| entry.rpc().misses())
                             .sum::<u64>(),
@@ -377,7 +382,7 @@ impl Command {
                         .iter()
                         .map(|entry| entry.rpc().wait_ns())
                         .sum::<u64>()
-                        + invariant_entries
+                        + system_invariant_entries
                             .iter()
                             .map(|entry| entry.rpc().wait_ns())
                             .sum::<u64>(),
@@ -386,7 +391,8 @@ impl Command {
         let stats = Stats::new()
             .with_metadata(metadata)
             .with_handlers_stats(handler_entries)
-            .with_invariants_stats(invariant_entries);
+            .with_system_invariants_stats(system_invariant_entries)
+            .with_broken_invariants_stats(broken_invariant_entries);
         let stats_file = StatsWriter::new()
             .with_root(&root)
             .with_stats(stats)
