@@ -10,6 +10,10 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Added
 
+- `ripfuzz clean` removes generated artifacts from `.ripfuzz`, keeping the solc
+  binary cache under `.ripfuzz/bin` and fetched dependencies under
+  `.ripfuzz/dependencies`. `--root` selects the project root.
+
 ### Changed
 
 - `ripfuzz test` statistics rename the `invariants` array to

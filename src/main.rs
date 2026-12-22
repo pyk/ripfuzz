@@ -18,6 +18,8 @@ struct Cli {
 enum Commands {
     /// Initialize a new ripfuzz project.
     Init(cli::init::Command),
+    /// Remove generated artifacts from the `.ripfuzz` directory.
+    Clean(cli::clean::Command),
     /// Fetch and install a dependency.
     Fetch(cli::fetch::Command),
     /// Compile a contract and print warnings.
@@ -47,6 +49,7 @@ fn main() -> ExitCode {
 
     let result = match cli.command {
         Commands::Init(command) => command.run(),
+        Commands::Clean(command) => command.run(),
         Commands::Fetch(command) => command.run(),
         Commands::Compile(command) => command.run(),
         Commands::Exec(command) => command.run(),
