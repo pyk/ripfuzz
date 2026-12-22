@@ -189,12 +189,37 @@ fn detect_platform() -> Result<String> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::fs;
+    use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// Spawns the copied shell, retrying while a concurrent fork still holds a
+    /// write descriptor to the executable.
+    fn spawn_shell(binary: impl AsRef<Path>, ready: impl AsRef<Path>) -> Child {
+        // 1. Retry a bounded number of times while the executable is busy.
+        for _ in 0..50 {
+            match Command::new(binary.as_ref())
+                .arg("-c")
+                .arg("touch \"$READY\"; read _")
+                .env("READY", ready.as_ref())
+                .stdin(Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => return child,
+                Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("failed to spawn copied shell: {err}"),
+            }
+        }
+
+        // 2. Fail loudly when the executable never becomes available.
+        panic!("copied shell stayed busy for 500ms");
+    }
 
     #[test]
     fn write_binary_replaces_a_running_executable() {
@@ -204,13 +229,7 @@ mod tests {
         let binary = dir.path().join("solc-running");
         fs::copy("/bin/sh", &binary).unwrap();
         let ready = dir.path().join("ready");
-        let mut child = Command::new(&binary)
-            .arg("-c")
-            .arg("touch \"$READY\"; read _")
-            .env("READY", &ready)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_shell(&binary, &ready);
 
         // 2. Wait until the child is running the copied binary.
         let deadline = Instant::now() + Duration::from_secs(2);
