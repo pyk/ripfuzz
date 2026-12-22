@@ -10,9 +10,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,13 @@ use solc::{StandardJSONInput, StandardJSONOutput};
 use tracing::debug;
 
 use crate::compilers::solc::SolcInstaller;
+
+/// The number of attempts when the solc binary is briefly busy.
+const SPAWN_ATTEMPTS: usize = 50;
+
+/// Delay between spawn attempts while another thread's write descriptor is
+/// still inherited by a forked child.
+const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 /// Runs the installed solc binary for a compilation.
 ///
@@ -137,14 +145,7 @@ impl SolcExecutor {
             serde_json::to_string(&input_value).context("failed to serialize solc input")?;
 
         // 6. Spawn solc from the project root and feed it the input.
-        let mut child = Command::new(&binary)
-            .current_dir(&root)
-            .arg("--standard-json")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("failed to spawn solc {}", binary.display()))?;
+        let mut child = spawn_solc(&binary, &root)?;
 
         child
             .stdin
@@ -203,6 +204,37 @@ impl SolcExecutor {
         }
 
         Ok(parsed)
+    }
+}
+
+/// Spawn solc, retrying while another thread's in-flight write descriptor is
+/// inherited by a forked child between fork and exec.
+fn spawn_solc(binary: &Path, root: &Path) -> Result<std::process::Child> {
+    // 1. Retry a bounded number of times when the binary is briefly busy.
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match Command::new(binary)
+            .current_dir(root)
+            .arg("--standard-json")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == ErrorKind::ExecutableFileBusy && attempt < SPAWN_ATTEMPTS => {
+                debug!(
+                    "solc binary {} busy, retrying spawn ({attempt}/{SPAWN_ATTEMPTS})",
+                    binary.display()
+                );
+                std::thread::sleep(SPAWN_RETRY_DELAY);
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to spawn solc {}", binary.display()));
+            }
+        }
     }
 }
 
@@ -291,9 +323,47 @@ fn write_cache(path: impl AsRef<Path>, output: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(target_os = "linux")]
+    use std::sync::mpsc;
+    #[cfg(target_os = "linux")]
+    use std::thread;
+
     use solc::Optimizer;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_retries_while_the_binary_is_open_for_writing() {
+        // 1. Create an executable script that exits successfully.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("solc");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).unwrap();
+
+        // 2. Hold the script open for writing in another thread, then release
+        //    it after the retries have already started.
+        let writer = fs::OpenOptions::new().write(true).open(&script).unwrap();
+        let (started, receiver) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            started.send(()).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+        receiver.recv().unwrap();
+
+        // 3. The first exec is busy and the retry succeeds after the writer
+        //    closes the file.
+        let child = spawn_solc(&script, dir.path()).expect("spawn must retry past ETXTBSY");
+        let output = child.wait_with_output().unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(output.status.code(), Some(0));
+    }
 
     #[test]
     fn compile_hash_is_stable_across_source_insertion_order() {

@@ -17,6 +17,10 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Fixed
 
+- Solc compilation retries spawning the compiler when the binary is briefly
+  open for writing, so concurrent compilations no longer fail intermittently
+  with `Text file busy`.
+
 - `ripfuzz test` statistics now include a top-level `broken_invariants` list
   with each finding's id, description, level, source function, and trace path.
   Function-level `BrokenInvariantError` reports from handler calls are no
