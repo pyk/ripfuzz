@@ -12,7 +12,6 @@ have a severe negative impact on the project and the user.
 | ID     | Rule                                                         |
 | :----- | :----------------------------------------------------------- |
 | GEN-01 | MUST run `make lint` and `make test` before finishing a task |
-| GEN-02 | MUST use `cargo txt` to view crate documentation             |
 
 ### Code Design Rules
 
@@ -107,28 +106,6 @@ After cutting a release section, the empty `[Unreleased]` block MUST look like:
 | REL-02 | MUST push the release commit and tag to origin when cutting a release (e.g. `git push origin main` and `git push origin v0.4.0`)   |
 
 ## Tool References
-
-### cargo txt
-
-1. Build documentation: `cargo txt build <crate>`
-2. List all items: `cargo txt list <lib_name>`
-3. View a specific item: `cargo txt show <lib_name>::<item>`
-
-For example:
-
-```sh
-# Build the serde crate documentation
-cargo txt build serde
-
-# List all items in serde
-cargo txt list serde
-
-# View serde crate overview
-cargo txt show serde
-
-# View serde::Deserialize trait documentation
-cargo txt show serde::Deserialize
-```
 
 ### checkrs
 

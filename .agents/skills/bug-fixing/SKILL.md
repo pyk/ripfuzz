@@ -61,7 +61,6 @@ A harness is a plain `.sol` file referenced as `path/Harness.sol:Contract`.
 | FIX-19 | The regression test MUST NOT use `.contains()` for its assertions                                                                            |
 | FIX-20 | Solc artifact JSON MUST be explored with `python3 -c` one-liners                                                                             |
 | FIX-21 | When the fixture source or expected output already exists, you MUST abort before creating or overwriting it                                  |
-| FIX-22 | When consulting crate documentation, you MUST use `cargo txt`                                                                                |
 | FIX-23 | You MUST run `make lint` before finishing                                                                                                    |
 | FIX-24 | You MUST run `make test` before finishing                                                                                                    |
 | FIX-25 | You MUST add a `### Fixed` entry for the bug to `CHANGELOG.md` under `[Unreleased]` before finishing                                         |
