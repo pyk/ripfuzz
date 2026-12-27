@@ -8,8 +8,10 @@
 //! - 30% chance to generate an edge case (`0`, `1`, `max`, `max - 1`, ...)
 //! - 50% chance to generate a uniformly random value
 
-use alloy_dyn_abi::{DynSolType, DynSolValue};
+use alloy_dyn_abi::{DynSolType, DynSolValue, Specifier};
+use alloy_json_abi::Param;
 use alloy_primitives::{Address, Bytes, FixedBytes, I256, U256};
+use anyhow::{Context, Result};
 use fastrand::Rng;
 
 use crate::tester::corpus::literal::LiteralExtractor;
@@ -24,6 +26,59 @@ pub struct RandomValueGenerator<'a> {
 impl<'a> RandomValueGenerator<'a> {
     pub fn new(rng: &'a mut Rng, literals: &'a LiteralExtractor) -> Self {
         Self { rng, literals }
+    }
+
+    /// Generate a random value for the given ABI parameter, honoring enum
+    /// variant bounds carried by its internal type.
+    pub fn value_for_param(&mut self, param: &Param) -> Result<DynSolValue> {
+        // Resolve the ABI parameter instead of parsing `param.ty` alone,
+        // because struct parameters carry their fields in `components`.
+        let ty = param
+            .resolve()
+            .with_context(|| format!("failed to resolve type `{}`", param.ty))?;
+        Ok(self.param_value(param, &ty))
+    }
+
+    /// Generate a value for a resolved ABI parameter, threading its Solidity
+    /// type information through compound types.
+    fn param_value(&mut self, param: &Param, ty: &DynSolType) -> DynSolValue {
+        // 1. Enum leaves ABI-encode as `uint8`, so constrain them to valid
+        //    variant indices before falling back to ordinary generation.
+        if let Some(internal) = param.internal_type.as_ref()
+            && internal.is_enum()
+            && matches!(ty, DynSolType::Uint(8))
+        {
+            // Without a variant count, zero is the only guaranteed-valid index.
+            let variants = self
+                .literals
+                .enum_variant_count(internal)
+                .unwrap_or(1)
+                .max(1);
+            return DynSolValue::Uint(U256::from(self.rng.usize(..variants)), 8);
+        }
+
+        // 2. Recurse into tuples and arrays so nested enum fields stay bounded.
+        match ty {
+            DynSolType::Tuple(types) if param.components.len() == types.len() => {
+                let values = param
+                    .components
+                    .iter()
+                    .zip(types)
+                    .map(|(component, ty)| self.param_value(component, ty))
+                    .collect();
+                DynSolValue::Tuple(values)
+            }
+            DynSolType::Array(inner) => {
+                let len = self.rng.usize(0..=4);
+                let values = (0..len).map(|_| self.param_value(param, inner)).collect();
+                DynSolValue::Array(values)
+            }
+            DynSolType::FixedArray(inner, len) => {
+                let values = (0..*len).map(|_| self.param_value(param, inner)).collect();
+                DynSolValue::FixedArray(values)
+            }
+            _ => self.value(ty),
+        }
     }
 
     /// Generate a random value for the given ABI type.

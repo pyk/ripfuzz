@@ -10,7 +10,7 @@ use revm::primitives::Bytes;
 use tracing::{error, info, warn};
 
 use crate::cli::{HarnessId, display_path};
-use crate::compilers::solc::Solc;
+use crate::compilers::solc::{EnumVariants, Solc};
 use crate::config::Config;
 use crate::evm::{
     Chain, ChainConfig, CoverageReporter, CoverageWriter, ExecutionTraceWriter, ForkDBConfig,
@@ -246,6 +246,7 @@ impl Command {
             .with_max_calls(self.max_calls)
             .with_timeout(self.timeout.map(Duration::from_secs))
             .with_target_value(self.target_value.map(Value::new))
+            .with_enums(EnumVariants::from_output(&solc_output.output))
             .with_seed(seed);
         let best = match fuzzer.run() {
             Ok(best) => best,

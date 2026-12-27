@@ -1,5 +1,6 @@
 mod challenges;
 mod corpus_growth;
+mod handler_input;
 mod harness_deployment;
 mod harness_validation;
 mod stats;

@@ -20,10 +20,10 @@
 //! # }
 //! ```
 
-use alloy_dyn_abi::{DynSolValue, Specifier};
+use alloy_dyn_abi::DynSolValue;
 use alloy_json_abi::Function;
 use alloy_primitives::Address;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use fastrand::Rng;
 use revm::primitives::Bytes;
 
@@ -50,13 +50,7 @@ impl Call {
         let mut generator = RandomValueGenerator::new(rng, literals);
         let mut inputs = Vec::with_capacity(function.inputs.len());
         for input in &function.inputs {
-            // Resolve the ABI parameter instead of parsing `input.ty` alone,
-            // because struct parameters carry their fields in `components`
-            // and the bare type string is just `tuple`.
-            let ty = input
-                .resolve()
-                .with_context(|| format!("failed to resolve type `{}`", input.ty))?;
-            inputs.push(generator.value(&ty));
+            inputs.push(generator.value_for_param(input)?);
         }
         Ok(Self::new(function.clone(), DynSolValue::Tuple(inputs)))
     }
@@ -93,11 +87,50 @@ mod tests {
     use alloy_dyn_abi::{DynSolType, DynSolValue};
     use alloy_json_abi::Function;
     use alloy_primitives::{Address, U256};
+    use serde_json::json;
+    use solc::StandardJSONOutput;
+    use solc::ast::{
+        ContractDefinition, ContractDefinitionNode, EnumDefinition, EnumValue, SourceUnit,
+        SourceUnitNode,
+    };
 
     use super::*;
 
     fn literals() -> LiteralExtractor {
         LiteralExtractor::new()
+    }
+
+    fn literals_with_enum(contract: Option<&str>, name: &str, variants: usize) -> LiteralExtractor {
+        let enum_def = EnumDefinition {
+            canonical_name: match contract {
+                Some(contract) => format!("{contract}.{name}"),
+                None => name.to_owned(),
+            },
+            members: vec![EnumValue::default(); variants],
+            ..Default::default()
+        };
+        let node = match contract {
+            Some(contract) => SourceUnitNode::ContractDefinition(ContractDefinition {
+                name: contract.to_owned(),
+                nodes: vec![ContractDefinitionNode::EnumDefinition(enum_def)],
+                ..Default::default()
+            }),
+            None => SourceUnitNode::EnumDefinition(enum_def),
+        };
+        let ast = SourceUnit {
+            nodes: vec![node],
+            ..Default::default()
+        };
+        let output: StandardJSONOutput = serde_json::from_value(json!({
+            "sources": {
+                "Probe.sol": {
+                    "id": 1,
+                    "ast": serde_json::to_value(ast).unwrap()
+                }
+            }
+        }))
+        .unwrap();
+        LiteralExtractor::from_output(&output)
     }
 
     #[test]
@@ -209,5 +242,122 @@ mod tests {
 
         assert_eq!(transaction.target, target);
         assert_eq!(transaction.caller, caller);
+    }
+
+    /// Enum ABI parameters are `uint8` whose valid range comes from the AST
+    /// variant count. Nested struct fields, enum arrays, and plain `uint8`
+    /// fields must all be handled according to their Solidity type.
+    #[test]
+    fn random_calls_bound_enum_inputs_to_variant_count() {
+        let function: Function = serde_json::from_value(json!({
+            "type": "function",
+            "name": "action",
+            "inputs": [{
+                "name": "entity",
+                "type": "tuple",
+                "internalType": "struct Probe.ExampleEntity",
+                "components": [
+                    {"name": "mode", "type": "uint8", "internalType": "uint8"},
+                    {"name": "modeEnum", "type": "uint8", "internalType": "enum Probe.EntityMode"},
+                    {"name": "modes", "type": "uint8[]", "internalType": "enum Probe.EntityMode[]"}
+                ]
+            }],
+            "outputs": [],
+            "stateMutability": "nonpayable"
+        }))
+        .unwrap();
+        let literals = literals_with_enum(Some("Probe"), "EntityMode", 2);
+        let mut rng = Rng::with_seed(7);
+        let mut seen = [false; 2];
+        let mut wide_uint8 = false;
+
+        for _ in 0..500 {
+            let call = Call::random(&mut rng, &function, &literals).unwrap();
+            let DynSolValue::Tuple(args) = call.args else {
+                panic!("arguments must be a tuple");
+            };
+            let DynSolValue::Tuple(fields) = &args[0] else {
+                panic!("entity must be a tuple");
+            };
+            let DynSolValue::Uint(mode, 8) = fields[0] else {
+                panic!("mode must be a uint8");
+            };
+            let DynSolValue::Uint(mode_enum, 8) = fields[1] else {
+                panic!("modeEnum must be a uint8");
+            };
+            let DynSolValue::Array(modes) = &fields[2] else {
+                panic!("modes must be an array");
+            };
+            let index = usize::try_from(mode_enum).unwrap();
+            assert!(index < 2, "enum value {index} is out of range");
+            seen[index] = true;
+            wide_uint8 |= mode > U256::from(1);
+            for value in modes {
+                let DynSolValue::Uint(value, 8) = value else {
+                    panic!("modes elements must be uint8");
+                };
+                assert!(
+                    *value < U256::from(2),
+                    "enum array value {value} is out of range"
+                );
+            }
+        }
+
+        assert_eq!(seen, [true, true], "both enum variants should be reachable");
+        assert!(wide_uint8, "plain uint8 fields should stay unrestricted");
+    }
+
+    /// Top-level file enums have no contract qualifier in `internalType`.
+    #[test]
+    fn random_calls_bound_file_level_enums() {
+        let function: Function = serde_json::from_value(json!({
+            "type": "function",
+            "name": "set",
+            "inputs": [{"name": "mode", "type": "uint8", "internalType": "enum TopMode"}],
+            "outputs": [],
+            "stateMutability": "nonpayable"
+        }))
+        .unwrap();
+        let literals = literals_with_enum(None, "TopMode", 3);
+        let mut rng = Rng::with_seed(11);
+        let mut seen = [false; 3];
+
+        for _ in 0..300 {
+            let call = Call::random(&mut rng, &function, &literals).unwrap();
+            let DynSolValue::Tuple(args) = call.args else {
+                panic!("arguments must be a tuple");
+            };
+            let DynSolValue::Uint(value, 8) = args[0] else {
+                panic!("mode must be a uint8");
+            };
+            let index = usize::try_from(value).unwrap();
+            assert!(index < 3, "enum value {index} is out of range");
+            seen[index] = true;
+        }
+
+        assert_eq!(seen, [true, true, true]);
+    }
+
+    /// If the enum definition is unavailable from the AST, zero is the only
+    /// index guaranteed to be accepted by the Solidity ABI decoder.
+    #[test]
+    fn unknown_enum_defaults_to_zero() {
+        let function: Function = serde_json::from_value(json!({
+            "type": "function",
+            "name": "set",
+            "inputs": [{"name": "mode", "type": "uint8", "internalType": "enum Missing.Mode"}],
+            "outputs": [],
+            "stateMutability": "nonpayable"
+        }))
+        .unwrap();
+        let mut rng = Rng::new();
+
+        for _ in 0..50 {
+            let call = Call::random(&mut rng, &function, &literals()).unwrap();
+            let DynSolValue::Tuple(args) = call.args else {
+                panic!("arguments must be a tuple");
+            };
+            assert_eq!(args[0], DynSolValue::Uint(U256::ZERO, 8));
+        }
     }
 }

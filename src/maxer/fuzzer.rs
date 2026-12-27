@@ -39,6 +39,7 @@ use anyhow::{Context, Result};
 use revm::primitives::Bytes;
 use tracing::{debug, error, info, warn};
 
+use crate::compilers::solc::EnumVariants;
 use crate::evm::{Chain, SharedCoverage, Transaction, TransactionResult};
 use crate::maxer::{Best, Call, Corpus, Delta, Records, Sequence, Value};
 
@@ -70,6 +71,7 @@ pub struct Fuzzer {
     max_calls: Option<usize>,
     timeout: Option<Duration>,
     target_value: Option<Value>,
+    enums: EnumVariants,
 }
 
 impl Fuzzer {
@@ -161,6 +163,12 @@ impl Fuzzer {
         self
     }
 
+    /// Set the enum variant counts extracted from the harness compilation.
+    pub fn with_enums(mut self, enums: EnumVariants) -> Self {
+        self.enums = enums;
+        self
+    }
+
     /// Run fuzzing and return the best sequence found.
     pub fn run(self) -> Result<Best> {
         // 1. Require the execution context.
@@ -195,6 +203,7 @@ impl Fuzzer {
             max_calls: self.max_calls.unwrap_or(8),
             timeout: self.timeout,
             target_value: self.target_value,
+            enums: self.enums,
             records: Records::new(),
         };
 
@@ -349,6 +358,7 @@ struct Execution {
     max_calls: usize,
     timeout: Option<Duration>,
     target_value: Option<Value>,
+    enums: EnumVariants,
     records: Records,
 }
 
@@ -514,7 +524,12 @@ fn worker(execution: &Execution, shared: &Shared, thread_id: usize, runs: u64) -
         // checkrs: allow(clone_in_loops) the initial snapshot seeds every run
         let initial = execution.chain.clone();
         let (base_sequence, base_value, pending, base_chain) = if fresh {
-            let sequence = Sequence::random(&mut rng, &execution.handlers, execution.max_calls)?;
+            let sequence = Sequence::random(
+                &mut rng,
+                &execution.handlers,
+                execution.max_calls,
+                &execution.enums,
+            )?;
             let pending = sequence.calls().to_vec();
             (Sequence::empty(), execution.initial_value, pending, initial)
         } else {
@@ -549,7 +564,7 @@ fn worker(execution: &Execution, shared: &Shared, thread_id: usize, runs: u64) -
                 //     - a leading `noiseWrite` that consumes a slot is replaced
                 //     - the value climb can still reach `max_calls` pure calls
                 let function = &execution.handlers[rng.usize(..execution.handlers.len())];
-                let call = Call::random(&mut rng, function)?;
+                let call = Call::random(&mut rng, function, &execution.enums)?;
                 let mut calls = base_sequence.calls().to_vec();
                 let pos = rng.usize(..calls.len());
                 calls[pos] = call;
@@ -557,7 +572,7 @@ fn worker(execution: &Execution, shared: &Shared, thread_id: usize, runs: u64) -
                 (Sequence::empty(), execution.initial_value, pending, initial)
             } else {
                 let function = &execution.handlers[rng.usize(..execution.handlers.len())];
-                let call = Call::random(&mut rng, function)?;
+                let call = Call::random(&mut rng, function, &execution.enums)?;
                 (base_sequence, base_value, vec![call], base_chain)
             }
         };

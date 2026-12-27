@@ -34,6 +34,11 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
   `--root` keeps compiler downloads inside the selected project root instead of
   the process working directory.
 
+- `ripfuzz test` and `ripfuzz max` now generate valid `enum` handler inputs by
+  bounding `uint8` values to the enum's variant count from the solc AST.
+  Previously, arbitrary `uint8` values caused ABI decoding failures before
+  handler bodies ran.
+
 ## [0.9.7] - 2026-12-21
 
 ### Added

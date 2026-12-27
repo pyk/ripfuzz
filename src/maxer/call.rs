@@ -8,16 +8,17 @@
 //! use ripfuzz::maxer::Call;
 //!
 //! // let function = Function::parse("deposit(uint256)")?;
-//! // let call = Call::random(&mut rng, &function)?;
+//! // let call = Call::random(&mut rng, &function, &EnumVariants::default())?;
 //! // let data = call.calldata()?;
 //! ```
 
 use alloy_dyn_abi::{DynSolType, DynSolValue, Specifier};
-use alloy_json_abi::Function;
+use alloy_json_abi::{Function, Param};
 use alloy_primitives::{Address, FixedBytes, I256, Selector, U256};
 use anyhow::{Context, Result, bail};
 use revm::primitives::Bytes;
 
+use crate::compilers::solc::EnumVariants;
 use crate::evm::Transaction;
 
 /// Maximum length of randomly generated dynamic bytes.
@@ -49,8 +50,13 @@ impl Call {
         Self { function, args }
     }
 
-    /// Generate a random call for the given function.
-    pub fn random(rng: &mut fastrand::Rng, function: &Function) -> Result<Self> {
+    /// Generate a random call for the given function, honoring enum variant
+    /// bounds carried by its internal type.
+    pub fn random(
+        rng: &mut fastrand::Rng,
+        function: &Function,
+        enums: &EnumVariants,
+    ) -> Result<Self> {
         let mut inputs = Vec::with_capacity(function.inputs.len());
         for input in &function.inputs {
             // Resolve the ABI parameter instead of parsing `input.ty` alone,
@@ -59,7 +65,7 @@ impl Call {
             let ty = input
                 .resolve()
                 .with_context(|| format!("failed to resolve type `{}`", input.ty))?;
-            inputs.push(random_value(rng, &ty)?);
+            inputs.push(random_param(rng, input, &ty, enums)?);
         }
         Ok(Self::new(function.clone(), DynSolValue::Tuple(inputs)))
     }
@@ -93,6 +99,53 @@ impl Call {
         Transaction::new(target)
             .caller(caller)
             .calldata(self.calldata())
+    }
+}
+
+/// Generate a random value for a resolved ABI parameter, threading its
+/// Solidity type information through compound types.
+fn random_param(
+    rng: &mut fastrand::Rng,
+    param: &Param,
+    ty: &DynSolType,
+    enums: &EnumVariants,
+) -> Result<DynSolValue> {
+    // 1. Enum leaves ABI-encode as `uint8`, so constrain them to valid
+    //    variant indices before falling back to ordinary generation.
+    if let Some(internal) = param.internal_type.as_ref()
+        && internal.is_enum()
+        && matches!(ty, DynSolType::Uint(8))
+    {
+        // Without a variant count, zero is the only guaranteed-valid index.
+        let variants = enums.variant_count(internal).unwrap_or(1).max(1);
+        return Ok(DynSolValue::Uint(U256::from(rng.usize(..variants)), 8));
+    }
+
+    // 2. Recurse into tuples and arrays so nested enum fields stay bounded.
+    match ty {
+        DynSolType::Tuple(types) if param.components.len() == types.len() => {
+            let values = param
+                .components
+                .iter()
+                .zip(types)
+                .map(|(component, ty)| random_param(rng, component, ty, enums))
+                .collect::<Result<Vec<DynSolValue>>>()?;
+            Ok(DynSolValue::Tuple(values))
+        }
+        DynSolType::Array(inner) => {
+            let len = rng.usize(..=MAX_ARRAY_LEN);
+            let values = (0..len)
+                .map(|_| random_param(rng, param, inner, enums))
+                .collect::<Result<Vec<DynSolValue>>>()?;
+            Ok(DynSolValue::Array(values))
+        }
+        DynSolType::FixedArray(inner, len) => {
+            let values = (0..*len)
+                .map(|_| random_param(rng, param, inner, enums))
+                .collect::<Result<Vec<DynSolValue>>>()?;
+            Ok(DynSolValue::FixedArray(values))
+        }
+        _ => random_value(rng, ty),
     }
 }
 
@@ -207,7 +260,12 @@ mod tests {
     #[test]
     fn random_call_matches_inputs() {
         let function = Function::parse("set(uint256,address,bool)").unwrap();
-        let call = Call::random(&mut fastrand::Rng::new(), &function).unwrap();
+        let call = Call::random(
+            &mut fastrand::Rng::new(),
+            &function,
+            &EnumVariants::default(),
+        )
+        .unwrap();
 
         let DynSolValue::Tuple(args) = call.args else {
             panic!("arguments must be a tuple");
@@ -221,7 +279,12 @@ mod tests {
     #[test]
     fn random_call_encodes() {
         let function = Function::parse("f(bytes,string,uint256[2])").unwrap();
-        let call = Call::random(&mut fastrand::Rng::new(), &function).unwrap();
+        let call = Call::random(
+            &mut fastrand::Rng::new(),
+            &function,
+            &EnumVariants::default(),
+        )
+        .unwrap();
         let data = call.calldata();
 
         assert!(!data.is_empty());
@@ -235,7 +298,12 @@ mod tests {
     #[test]
     fn random_call_supports_struct_parameters() {
         let function = Function::parse("f((uint256,address),uint256[])").unwrap();
-        let call = Call::random(&mut fastrand::Rng::new(), &function).unwrap();
+        let call = Call::random(
+            &mut fastrand::Rng::new(),
+            &function,
+            &EnumVariants::default(),
+        )
+        .unwrap();
 
         let DynSolValue::Tuple(args) = &call.args else {
             panic!("arguments must be a tuple");
@@ -256,7 +324,12 @@ mod tests {
     #[test]
     fn unsupported_function_parameter_fails() {
         let function = Function::parse("f(function)").unwrap();
-        let err = Call::random(&mut fastrand::Rng::new(), &function).unwrap_err();
+        let err = Call::random(
+            &mut fastrand::Rng::new(),
+            &function,
+            &EnumVariants::default(),
+        )
+        .unwrap_err();
 
         assert_eq!(
             err.to_string(),

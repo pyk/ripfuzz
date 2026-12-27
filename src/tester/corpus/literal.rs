@@ -11,6 +11,8 @@
 //! - addresses (checksummed hex literals and numbers that fit in 160 bits)
 //! - dynamic bytes (hex string literals and trimmed number words)
 //! - strings (plain, hex, and unicode string literals)
+//! - enum variant counts, keyed by canonical Solidity enum name, so generated
+//!   values for `enum` ABI parameters stay within their declared range
 //!
 //! Number subdenominations (`wei`, `gwei`, `ether`, `seconds`, `minutes`,
 //! `hours`, `days`, `weeks`) are applied before the value is stored, so
@@ -20,8 +22,11 @@
 
 use std::collections::HashMap;
 
+use alloy_json_abi::InternalType;
 use alloy_primitives::{Address, Bytes, I256, U256};
 use solc::StandardJSONOutput;
+
+use crate::compilers::solc::EnumVariants;
 
 /// Literals collected from the harness sources, grouped to map directly to
 /// [`DynSolValue`](alloy_dyn_abi::DynSolValue) variants.
@@ -34,6 +39,7 @@ pub struct LiteralExtractor {
     addresses: Vec<Address>,
     byte_strings: Vec<Bytes>,
     strings: Vec<String>,
+    enums: EnumVariants,
 }
 
 impl LiteralExtractor {
@@ -45,7 +51,10 @@ impl LiteralExtractor {
     /// Walk the AST of every source in the solc output and collect all
     /// literal values by kind.
     pub fn from_output(output: &StandardJSONOutput) -> Self {
-        let mut out = Self::default();
+        let mut out = Self {
+            enums: EnumVariants::from_output(output),
+            ..Default::default()
+        };
         for source in output.sources.values() {
             if let Some(ast) = source.ast.as_ref() {
                 visit_source_unit(ast, &mut out);
@@ -63,6 +72,7 @@ impl LiteralExtractor {
             && self.fixed.is_empty()
             && self.byte_strings.is_empty()
             && self.strings.is_empty()
+            && self.enums.is_empty()
     }
 
     /// The boolean literals.
@@ -99,6 +109,15 @@ impl LiteralExtractor {
     /// The string literals.
     pub fn strings(&self) -> &[String] {
         &self.strings
+    }
+
+    /// The number of variants of the enum described by `internal_type`.
+    ///
+    /// ABI enum parameters use `uint8` and carry their Solidity name in the
+    /// `internalType` field, possibly with array suffixes. The name is matched
+    /// against the canonical enum names collected from the solc AST.
+    pub fn enum_variant_count(&self, internal_type: &InternalType) -> Option<usize> {
+        self.enums.variant_count(internal_type)
     }
 }
 

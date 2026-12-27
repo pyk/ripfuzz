@@ -8,7 +8,7 @@
 //! use ripfuzz::maxer::Sequence;
 //!
 //! // let handlers: Vec<Function> = max_harness.handlers()...;
-//! // let sequence = Sequence::random(&mut rng, &handlers, 8)?;
+//! // let sequence = Sequence::random(&mut rng, &handlers, 8, &enums)?;
 //! ```
 
 use std::fmt;
@@ -18,6 +18,7 @@ use alloy_json_abi::Function;
 use alloy_primitives::Address;
 use anyhow::{Result, ensure};
 
+use crate::compilers::solc::EnumVariants;
 use crate::evm::Transaction;
 use crate::maxer::Call;
 
@@ -41,6 +42,7 @@ impl Sequence {
         rng: &mut fastrand::Rng,
         handlers: &[Function],
         max_calls: usize,
+        enums: &EnumVariants,
     ) -> Result<Self> {
         ensure!(
             !handlers.is_empty(),
@@ -50,7 +52,7 @@ impl Sequence {
         let mut calls = Vec::with_capacity(len);
         for _ in 0..len {
             let function = &handlers[rng.usize(..handlers.len())];
-            calls.push(Call::random(rng, function)?);
+            calls.push(Call::random(rng, function, enums)?);
         }
         Ok(Self(calls))
     }
@@ -121,7 +123,8 @@ mod tests {
     fn random_length_within_bounds() {
         let mut rng = fastrand::Rng::new();
         for _ in 0..32 {
-            let sequence = Sequence::random(&mut rng, &handlers(), 3).unwrap();
+            let sequence =
+                Sequence::random(&mut rng, &handlers(), 3, &EnumVariants::default()).unwrap();
             assert!((1..=3).contains(&sequence.len()));
         }
     }
@@ -129,7 +132,8 @@ mod tests {
     #[test]
     fn random_calls_use_handlers() {
         let mut rng = fastrand::Rng::new();
-        let sequence = Sequence::random(&mut rng, &handlers(), 4).unwrap();
+        let sequence =
+            Sequence::random(&mut rng, &handlers(), 4, &EnumVariants::default()).unwrap();
 
         for call in &sequence.0 {
             let signature = call.signature();
@@ -143,7 +147,7 @@ mod tests {
     #[test]
     fn random_with_empty_handlers_fails() {
         let mut rng = fastrand::Rng::new();
-        let err = Sequence::random(&mut rng, &[], 4).unwrap_err();
+        let err = Sequence::random(&mut rng, &[], 4, &EnumVariants::default()).unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -166,7 +170,8 @@ mod tests {
     #[test]
     fn display_joins_signatures() {
         let mut rng = fastrand::Rng::new();
-        let sequence = Sequence::random(&mut rng, &handlers(), 1).unwrap();
+        let sequence =
+            Sequence::random(&mut rng, &handlers(), 1, &EnumVariants::default()).unwrap();
         let displayed = sequence.to_string();
 
         assert_eq!(displayed, sequence.0[0].signature());

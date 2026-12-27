@@ -85,6 +85,7 @@ mod tests {
     use revm::primitives::Bytes;
 
     use super::*;
+    use crate::compilers::solc::EnumVariants;
     use crate::evm::{ChainConfig, TransactionResult};
 
     fn value(n: u64) -> Value {
@@ -132,7 +133,13 @@ mod tests {
     fn consider_keeps_the_replacing_sequence() {
         let mut best = Best::new(Sequence::empty(), value(10));
         let mut rng = fastrand::Rng::new();
-        let sequence = Sequence::random(&mut rng, &[Function::parse("inc()").unwrap()], 1).unwrap();
+        let sequence = Sequence::random(
+            &mut rng,
+            &[Function::parse("inc()").unwrap()],
+            1,
+            &EnumVariants::default(),
+        )
+        .unwrap();
 
         assert!(best.consider(
             sequence.clone(),
@@ -213,7 +220,7 @@ mod tests {
     fn sequence_of_len(rng: &mut fastrand::Rng, len: usize) -> Sequence {
         let handlers = [Function::parse("inc()").unwrap()];
         loop {
-            let sequence = Sequence::random(rng, &handlers, len).unwrap();
+            let sequence = Sequence::random(rng, &handlers, len, &EnumVariants::default()).unwrap();
             if sequence.len() == len {
                 return sequence;
             }

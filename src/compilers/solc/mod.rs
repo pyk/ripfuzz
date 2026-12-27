@@ -18,6 +18,7 @@ use anyhow::{Context, Result, ensure};
 use solc::{ContractOutput, EvmVersion, Severity, StandardJSONOutput};
 use tracing::info;
 
+pub use enums::EnumVariants;
 pub use exec::SolcExecutor;
 pub use input::StandardJSONInputBuilder;
 pub use installer::SolcInstaller;
@@ -26,6 +27,7 @@ pub use source::SourceResolver;
 
 use crate::cli::HarnessId;
 
+pub mod enums;
 pub mod exec;
 pub mod input;
 pub mod installer;

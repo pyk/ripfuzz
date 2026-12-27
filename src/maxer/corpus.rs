@@ -582,6 +582,7 @@ mod tests {
     use fastrand::Rng;
 
     use super::*;
+    use crate::compilers::solc::EnumVariants;
     use crate::evm::ChainConfig;
     use crate::maxer::Sequence;
 
@@ -590,7 +591,7 @@ mod tests {
             Function::parse("a()").unwrap(),
             Function::parse("b()").unwrap(),
         ];
-        Sequence::random(&mut Rng::new(), &handlers, 3).unwrap()
+        Sequence::random(&mut Rng::new(), &handlers, 3, &EnumVariants::default()).unwrap()
     }
 
     fn test_chain() -> Chain {
