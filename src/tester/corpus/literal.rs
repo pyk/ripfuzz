@@ -187,7 +187,9 @@ fn visit_statement(stmt: &solc::ast::Statement, out: &mut LiteralExtractor) {
             if let Some(init) = &for_stmt.initialization_expression {
                 visit_expression(init, out);
             }
-            visit_expression(&for_stmt.condition, out);
+            if let Some(condition) = &for_stmt.condition {
+                visit_expression(condition, out);
+            }
             if let Some(loop_expr) = &for_stmt.loop_expression {
                 visit_expression(loop_expr, out);
             }

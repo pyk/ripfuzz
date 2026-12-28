@@ -3222,9 +3222,9 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
 name = "solc"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49db6295f957c31508e22905d6786b945d4fdba4c951e4f6c0337642a73931f5"
+checksum = "1f86c0fce43e345ffb1e35dd9ad96dbb45bf2f7ab40bac96e2622c455b5d464d"
 dependencies = [
  "serde",
  "serde_json",

@@ -1138,7 +1138,9 @@ impl RefWalk<'_> {
                 if let Some(initialization) = &statement.initialization_expression {
                     self.expression(initialization);
                 }
-                self.expression(&statement.condition);
+                if let Some(condition) = &statement.condition {
+                    self.expression(condition);
+                }
                 if let Some(loop_expression) = &statement.loop_expression {
                     self.expression(loop_expression);
                 }
