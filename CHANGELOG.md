@@ -10,6 +10,14 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Added
 
+### Changed
+
+### Fixed
+
+## [0.9.8] - 2026-12-28
+
+### Added
+
 - `ripfuzz clean` removes generated artifacts from `.ripfuzz`, keeping the solc
   binary cache under `.ripfuzz/bin` and fetched dependencies under
   `.ripfuzz/dependencies`. `--root` selects the project root.
@@ -559,7 +567,8 @@ Initial public release
   `SharedCorpus`, `CorpusReplayer`, and `CoverageReporter` types for
   programmatic use
 
-[unreleased]: https://github.com/pyk/ripfuzz/compare/v0.9.7...HEAD
+[unreleased]: https://github.com/pyk/ripfuzz/compare/v0.9.8...HEAD
+[0.9.8]: https://github.com/pyk/ripfuzz/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/pyk/ripfuzz/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/pyk/ripfuzz/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/pyk/ripfuzz/compare/v0.9.4...v0.9.5
