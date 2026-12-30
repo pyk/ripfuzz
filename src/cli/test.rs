@@ -162,8 +162,12 @@ impl Command {
         info!("deploying harness");
         let deployment = chain.deploy(&test_harness)?;
         if !deployment.result.success {
-            let trace_file = trace_writer.write(&deployment.trace)?;
-            error!("execution trace: {}", trace_file.display());
+            let files = trace_writer.write(&deployment.trace)?;
+            error!(
+                "execution trace: {} and {}",
+                files.log.display(),
+                files.json.display()
+            );
             bail!(
                 "harness contract `{}` deployment failed",
                 test_harness.id().name
@@ -182,8 +186,12 @@ impl Command {
                 .calldata(Bytes::from(setup.selector().as_slice().to_vec()));
             let setup_output = chain.setup(setup_input)?;
             if !setup_output.result.success {
-                let trace_file = trace_writer.write(&setup_output.trace)?;
-                error!("execution trace: {}", trace_file.display());
+                let files = trace_writer.write(&setup_output.trace)?;
+                error!(
+                    "execution trace: {} and {}",
+                    files.log.display(),
+                    files.json.display()
+                );
                 bail!("harness contract `{}` setup failed", test_harness.id().name);
             }
             coverage.merge(&setup_output.coverage);
@@ -279,7 +287,7 @@ impl Command {
         );
 
         // 15. Re-run every broken invariant on a traced chain clone and save its
-        //     execution trace under `.ripfuzz/traces`, logging the trace path
+        //     execution traces under `.ripfuzz/traces`, logging both paths
         //     relative to the root.
         //
         //     The trigger call runs last and its state is discarded, so the
@@ -292,8 +300,8 @@ impl Command {
             .with_run_id(&run);
         let mut broken_invariant_entries = Vec::with_capacity(broken_invariants.len());
         for broken in &broken_invariants {
-            let trace = reporter.report(broken)?;
-            broken_invariant_entries.push(BrokenInvariantStats::new(broken, &trace));
+            let files = reporter.report(broken)?;
+            broken_invariant_entries.push(BrokenInvariantStats::new(broken, &files.log));
         }
 
         // 16. Run the summary function when no broken invariant was found so the
@@ -308,11 +316,12 @@ impl Command {
             let summary_output = summary_chain.exec(std::slice::from_ref(&summary_tx))?;
             let trace = summary_output.trace.context("summary call trace missing")?;
             info!("\n{}", trace.display_logs_with(&trace_context));
-            let trace_file = trace_writer.write(&trace)?;
+            let files = trace_writer.write(&trace)?;
             info!(
-                "execution trace for {} saved to {}",
+                "execution trace for {} saved to {} and {}",
                 test_harness.id(),
-                display_path(&root, &trace_file)
+                display_path(&root, &files.log),
+                display_path(&root, &files.json)
             );
         }
 

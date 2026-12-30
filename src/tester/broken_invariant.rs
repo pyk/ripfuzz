@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::cli::RunId;
-use crate::evm::{Chain, ExecutionTraceWriter, Trace, TraceContext, Transaction};
+use crate::evm::{Chain, ExecutionTraceWriter, Trace, TraceContext, TraceFiles, Transaction};
 use crate::tester::Sequence;
 
 /// The scope of a broken invariant report.
@@ -287,8 +287,8 @@ impl BrokenInvariantReporter {
     }
 
     /// Re-run the broken invariant on a traced chain clone, save its
-    /// execution trace, and return the trace path relative to the root.
-    pub fn report(&self, broken: &BrokenInvariant) -> Result<PathBuf> {
+    /// execution traces, and return their paths relative to the root.
+    pub fn report(&self, broken: &BrokenInvariant) -> Result<TraceFiles> {
         // 1. Require the execution context.
         let chain = self
             .chain
@@ -317,36 +317,47 @@ impl BrokenInvariantReporter {
         //    does not invalidate the logs of the calls before it.
         let output = rerun_chain.exec(&transactions)?;
 
-        // 4. Save the execution trace for offline analysis.
+        // 4. Save the execution traces for offline analysis.
         let trace = output
             .trace
             .context("broken invariant re-run trace missing")?;
-        let trace_file = self.save_trace(trace_context, &trace)?;
+        let files = self.save_trace(trace_context, &trace)?;
         info!(
-            "broken invariant {} saved to {}",
+            "broken invariant {} saved to {} and {}",
             broken.id(),
-            trace_file.display()
+            files.log.display(),
+            files.json.display()
         );
-        Ok(trace_file)
+        Ok(files)
     }
 
-    /// Save an execution trace under `{root}/.ripfuzz/traces` and return its
-    /// path relative to the root for logging.
-    fn save_trace(&self, trace_context: &TraceContext, trace: &Trace) -> Result<PathBuf> {
-        // 1. Write the execution trace through the shared trace writer.
+    /// Save both execution traces under `{root}/.ripfuzz/traces` and return
+    /// their paths relative to the root for logging.
+    fn save_trace(&self, trace_context: &TraceContext, trace: &Trace) -> Result<TraceFiles> {
+        // 1. Write the execution traces through the shared trace writer.
         let mut writer =
             ExecutionTraceWriter::new(&self.root).with_trace_context(trace_context.clone());
         if let Some(run) = &self.run_id {
             writer = writer.with_run_id(run);
         }
-        let trace_file = writer.write(trace)?;
+        let files = writer.write(trace)?;
 
-        // 2. Return the path relative to the root so logs stay portable.
-        //    The writer returns an absolute path, so the root is absolutized
+        // 2. Return the paths relative to the root so logs stay portable.
+        //    The writer returns absolute paths, so the root is absolutized
         //    before stripping.
         let root = absolute(&self.root)?;
-        let relative = trace_file.strip_prefix(root).unwrap_or(&trace_file);
-        Ok(relative.to_path_buf())
+        Ok(TraceFiles {
+            log: files
+                .log
+                .strip_prefix(&root)
+                .unwrap_or(&files.log)
+                .to_path_buf(),
+            json: files
+                .json
+                .strip_prefix(&root)
+                .unwrap_or(&files.json)
+                .to_path_buf(),
+        })
     }
 }
 

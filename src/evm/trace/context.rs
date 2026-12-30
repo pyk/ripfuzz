@@ -11,6 +11,8 @@ use alloy_primitives::{B256, FixedBytes, U256, b256, keccak256};
 use alloy_sol_types::SolError;
 use revm::primitives::{Address, Bytes};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use solc::ast::{
     ContractDefinition, ContractDefinitionNode, ElementaryType, FunctionDefinition, SourceUnit,
     SourceUnitNode, StorageLocation,
@@ -23,6 +25,10 @@ use crate::evm::cheatcode::VM_ADDRESS;
 use crate::evm::trace::common_events::CommonEvents;
 use crate::evm::trace::evmole::Evmole;
 use crate::evm::trace::{MappingSlots, StorageType};
+
+alloy_sol_types::sol! {
+    error BrokenInvariantError(string id, string description);
+}
 
 /// A single bytecode entry for matching runtime code against artifacts.
 #[derive(Debug, Clone)]
@@ -75,6 +81,54 @@ pub struct StorageChangeInfo<'a> {
     pub ty: &'a StorageType,
     pub offset: usize,
     pub bytes: usize,
+}
+
+/// One decoded ABI value with its parameter name, Solidity type, and JSON value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodedValue {
+    /// ABI parameter name, empty when the type is inferred without an ABI.
+    pub name: Option<String>,
+    /// Solidity type used to decode the value.
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// Structured value, with large integers kept as decimal strings.
+    pub value: serde_json::Value,
+}
+
+/// Structured revert reason decoded from EVM return data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DecodedRevert {
+    Error {
+        message: String,
+    },
+    Panic {
+        code: String,
+        kind: String,
+    },
+    BrokenInvariant {
+        id: String,
+        description: String,
+    },
+    CustomError {
+        name: String,
+        arguments: Vec<DecodedValue>,
+    },
+    NoCode {
+        address: String,
+    },
+    Empty,
+    Unknown {
+        data: String,
+    },
+}
+
+/// A decoded `Log(...)` cheatcode event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecodedLogEvent {
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<DecodedValue>,
 }
 
 /// Metadata for a mapping variable so that hashed mapping slots can be
@@ -217,14 +271,6 @@ impl TraceContext {
         self.labels.get(address).map(|s| s.as_str())
     }
 
-    /// Find the first ABI that contains a function matching the given selector.
-    pub fn get_abi(&self, selector: [u8; 4]) -> Option<&JsonAbi> {
-        let sel = FixedBytes::new(selector);
-        self.abis
-            .iter()
-            .find(|abi| abi.function_by_selector(sel).is_some())
-    }
-
     /// Look up a contract name by its runtime bytecode.
     ///
     /// Matches against the bytecode index, masking out library link-reference
@@ -269,17 +315,6 @@ impl TraceContext {
             }
         }
         None
-    }
-
-    /// Look up a contract name by the keccak-256 hash of its runtime bytecode.
-    ///
-    /// This is a cheaper alternative to [`resolve_by_bytecode`] when the
-    /// full bytecode has already been hashed (e.g. during trace collection).
-    pub fn resolve_by_code_hash(&self, hash: &B256) -> Option<&str> {
-        self.bytecode_entries
-            .iter()
-            .find(|entry| &entry.base_hash == hash)
-            .map(|entry| entry.name.as_str())
     }
 
     /// Look up the human-readable name for a storage slot in a contract.
@@ -930,65 +965,6 @@ impl TraceContext {
         }
         changes
     }
-
-    /// Decode a function call from its input data.
-    ///
-    /// Project ABIs and AST functions win. When neither matches, `evmole`
-    /// supplies argument types. The function name is then unknown, so the
-    /// caller prints the 4-byte selector.
-    pub fn decode_call(&self, data: &Bytes, evmole: Option<&Evmole>) -> (Option<&str>, String) {
-        if data.len() < 4 {
-            return (None, String::new());
-        }
-        let sel: [u8; 4] = data[..4].try_into().unwrap_or_default();
-        for abi in &self.abis {
-            if let Some(func) = abi.function_by_selector(FixedBytes::new(sel)) {
-                let types: Vec<DynSolType> = func
-                    .inputs
-                    .iter()
-                    .filter_map(|p| DynSolType::parse(&p.selector_type()).ok())
-                    .collect();
-                let args = if types.is_empty() {
-                    String::new()
-                } else {
-                    let tuple = DynSolType::Tuple(types);
-                    match tuple.abi_decode_params(&data[4..]) {
-                        Ok(DynSolValue::Tuple(values)) => {
-                            format_abi_args(&values, &func.inputs, &self.labels)
-                        }
-                        Ok(other) => format_abi_args(&[other], &func.inputs, &self.labels),
-                        Err(_) => "...".into(),
-                    }
-                };
-                return (Some(func.name.as_str()), args);
-            }
-        }
-        // Check AST for library/external functions not in ABIs.
-        if let Some(func) = self.ast_functions.get(&sel) {
-            let (name, args) = decode_ast_call(func, data, &self.struct_field_index);
-            return (Some(name), args);
-        }
-        if let Some(types) = evmole.and_then(|extracted| extracted.arguments(&sel)) {
-            return (None, self.format_evmole_args(types, data));
-        }
-        (None, "...".into())
-    }
-
-    fn format_evmole_args(&self, types: &[DynSolType], data: &Bytes) -> String {
-        if types.is_empty() {
-            return String::new();
-        }
-        let tuple = DynSolType::Tuple(types.to_vec());
-        match tuple.abi_decode_params(&data[4..]) {
-            Ok(DynSolValue::Tuple(values)) => values
-                .iter()
-                .map(|v| format_value(v, &self.labels))
-                .collect::<Vec<String>>()
-                .join(", "),
-            Ok(other) => format_value(&other, &self.labels),
-            Err(_) => "...".into(),
-        }
-    }
 }
 
 /// Walk a [`solc::ast::SourceUnit`] tree to collect all public/external
@@ -1116,14 +1092,15 @@ fn elementary_to_dyn_sol_type(ty: &ElementaryType) -> DynSolType {
 }
 
 /// Decode a library call using the AST [`FunctionDefinition`] and struct index.
-fn decode_ast_call<'a>(
+fn decode_ast_call_values<'a>(
     func: &'a FunctionDefinition,
     data: &Bytes,
     struct_index: &HashMap<i64, Vec<solc::ast::VariableDeclaration>>,
-) -> (&'a str, String) {
+    labels: &HashMap<Address, String>,
+) -> (&'a str, Option<Vec<DecodedValue>>) {
     let name = func.name.as_str();
-    let args_str = if data.len() <= 4 {
-        String::new()
+    let args = if data.len() <= 4 {
+        Some(Vec::new())
     } else {
         let types: Vec<DynSolType> = func
             .parameters
@@ -1132,40 +1109,85 @@ fn decode_ast_call<'a>(
             .map(|p| ast_type_to_dyn_sol_type(&p.type_name, &p.storage_location, struct_index))
             .collect();
         if types.is_empty() {
-            String::new()
+            Some(Vec::new())
         } else {
-            let tuple = DynSolType::Tuple(types);
-            match tuple.abi_decode_params(&data[4..]) {
+            match DynSolType::Tuple(types.clone()).abi_decode_params(&data[4..]) {
                 Ok(DynSolValue::Tuple(values)) => {
-                    let labels = HashMap::new();
-                    values
-                        .iter()
-                        .map(|v| format_value(v, &labels))
-                        .collect::<Vec<String>>()
-                        .join(", ")
+                    Some(decode_inferred_values(&values, &types, labels))
                 }
-                Ok(other) => format_value(&other, &HashMap::new()),
-                Err(_) => "...".into(),
+                Ok(other) => Some(decode_inferred_values(&[other], &types, labels)),
+                Err(_) => None,
             }
         }
     };
-    (name, args_str)
+    (name, args)
 }
 
 impl TraceContext {
-    /// Decode a function return value using the registered ABIs.
-    ///
-    /// Returns a formatted string of decoded return values if the function
-    /// selector is found and the return data can be decoded.
-    pub fn decode_return(&self, input: &Bytes, output: &Bytes) -> Option<String> {
+    /// Decode a function call into its name and structured parameters.
+    pub fn decode_call_values(
+        &self,
+        data: &Bytes,
+        evmole: Option<&Evmole>,
+    ) -> (Option<String>, Option<Vec<DecodedValue>>) {
+        // 1. Resolve the function selector against the registered ABIs.
+        if data.len() < 4 {
+            return (None, Some(Vec::new()));
+        }
+        let sel: [u8; 4] = data[..4].try_into().unwrap_or_default();
+        let func = self
+            .abis
+            .iter()
+            .find_map(|abi| abi.function_by_selector(FixedBytes::new(sel)));
+        if let Some(func) = func {
+            let types: Vec<DynSolType> = func
+                .inputs
+                .iter()
+                .filter_map(|p| DynSolType::parse(&p.selector_type()).ok())
+                .collect();
+            let args = match DynSolType::Tuple(types).abi_decode_params(&data[4..]) {
+                Ok(DynSolValue::Tuple(values)) => {
+                    Some(decode_params(&values, &func.inputs, &self.labels))
+                }
+                Ok(other) => Some(decode_params(&[other], &func.inputs, &self.labels)),
+                Err(_) => None,
+            };
+            return (Some(func.name.clone()), args);
+        }
+
+        // 2. Fall back to AST functions for library internal calls.
+        if let Some(func) = self.ast_functions.get(&sel) {
+            let (name, args) =
+                decode_ast_call_values(func, data, &self.struct_field_index, &self.labels);
+            return (Some(name.to_owned()), args);
+        }
+
+        // 3. Fall back to inferred argument types from evmole.
+        if let Some(types) = evmole.and_then(|extracted| extracted.arguments(&sel))
+            && let Ok(DynSolValue::Tuple(values)) =
+                DynSolType::Tuple(types.to_vec()).abi_decode_params(&data[4..])
+        {
+            return (
+                None,
+                Some(decode_inferred_values(&values, types, &self.labels)),
+            );
+        }
+        (None, None)
+    }
+
+    /// Decode a function return into structured ABI outputs.
+    pub fn decode_return_values(&self, input: &Bytes, output: &Bytes) -> Option<Vec<DecodedValue>> {
+        // 1. Require a selector and non-empty return data.
         if input.len() < 4 || output.is_empty() {
             return None;
         }
         let sel: [u8; 4] = input[..4].try_into().unwrap_or_default();
+
+        // 2. Decode the outputs using the ABI entry for the selector.
         for abi in &self.abis {
             if let Some(func) = abi.function_by_selector(FixedBytes::new(sel)) {
                 if func.outputs.is_empty() {
-                    return None;
+                    return Some(Vec::new());
                 }
                 let types: Vec<DynSolType> = func
                     .outputs
@@ -1175,49 +1197,30 @@ impl TraceContext {
                 if types.is_empty() {
                     return None;
                 }
-                let tuple = DynSolType::Tuple(types);
-                match tuple.abi_decode_params(output) {
+                return match DynSolType::Tuple(types).abi_decode_params(output) {
                     Ok(DynSolValue::Tuple(values)) => {
-                        let formatted = format_abi_args(&values, &func.outputs, &self.labels);
-                        return Some(formatted);
+                        Some(decode_params(&values, &func.outputs, &self.labels))
                     }
-                    Ok(other) => {
-                        let formatted = format_abi_args(&[other], &func.outputs, &self.labels);
-                        return Some(formatted);
-                    }
-                    Err(_) => return Some("...".into()),
-                }
+                    Ok(other) => Some(decode_params(&[other], &func.outputs, &self.labels)),
+                    Err(_) => None,
+                };
             }
         }
         None
     }
 
-    /// Decode an event log using the registered ABIs.
-    ///
-    /// Returns the event name (if found) and a formatted argument string.
-    pub fn decode_event(&self, log: &revm::primitives::Log) -> (Option<String>, String) {
-        let topics = log.data.topics();
-        let data = &log.data.data;
-
-        if topics.is_empty() {
-            return (None, format!("0x{}", hex::encode(data)));
-        }
-
-        let topic_0 = topics[0];
-        if let Some((name, args)) = self.decode_known_event(topic_0, log) {
-            return (Some(name), args);
-        }
-        (None, format!("0x{}", hex::encode(data)))
-    }
-
-    /// Decode a log whose topic0 matches an event declared in the registered
-    /// ABIs (project artifacts, then [`CommonEvents`]). Returns `None` when no
-    /// known event matches.
-    fn decode_known_event(
+    /// Decode an event log into its name and structured parameters.
+    pub fn decode_event_values(
         &self,
-        topic_0: B256,
         log: &revm::primitives::Log,
-    ) -> Option<(String, String)> {
+    ) -> (Option<String>, Option<Vec<DecodedValue>>) {
+        // 1. Require a topic0 to identify the event.
+        let topics = log.data.topics();
+        let Some(topic_0) = topics.first().copied() else {
+            return (None, None);
+        };
+
+        // 2. Match the event selector against the registered ABIs.
         for abi in &self.abis {
             for event in abi.events() {
                 if event.selector() != topic_0 {
@@ -1237,52 +1240,50 @@ impl TraceContext {
                     .filter(|p| !p.indexed)
                     .filter_map(|p| DynSolType::parse(&p.selector_type()).ok())
                     .collect();
-                let body = DynSolType::Tuple(body);
-                let Some(dyn_event) = DynSolEvent::new(Some(topic_0), indexed, body) else {
-                    return Some((name, "...".into()));
+                let Some(dyn_event) =
+                    DynSolEvent::new(Some(topic_0), indexed, DynSolType::Tuple(body))
+                else {
+                    return (Some(name), None);
                 };
-                match dyn_event.decode_log_data(&log.data) {
-                    Ok(decoded) => {
-                        let mut args = Vec::new();
-                        let mut indexed_idx = 0;
-                        let mut body_idx = 0;
-                        for param in &event.inputs {
-                            if param.indexed {
-                                if let Some(val) = decoded.indexed.get(indexed_idx) {
-                                    args.push(format!(
-                                        "{}: {}",
-                                        param.name(),
-                                        format_abi_value(val, param, &self.labels)
-                                    ));
-                                    indexed_idx += 1;
-                                }
-                            } else if let Some(val) = decoded.body.get(body_idx) {
-                                args.push(format!(
-                                    "{}: {}",
-                                    param.name(),
-                                    format_abi_value(val, param, &self.labels)
-                                ));
-                                body_idx += 1;
-                            }
-                        }
-                        return Some((name, args.join(", ")));
+
+                // 3. Reassemble indexed and body params in declaration order.
+                let Ok(decoded) = dyn_event.decode_log_data(&log.data) else {
+                    return (Some(name), None);
+                };
+                let mut args = Vec::new();
+                let mut indexed_idx = 0;
+                let mut body_idx = 0;
+                for param in &event.inputs {
+                    let value = if param.indexed {
+                        let value = decoded.indexed.get(indexed_idx);
+                        indexed_idx += 1;
+                        value
+                    } else {
+                        let value = decoded.body.get(body_idx);
+                        body_idx += 1;
+                        value
+                    };
+                    if let Some(value) = value {
+                        args.push(DecodedValue {
+                            name: (!param.name().is_empty())
+                                .then(|| String::from(param.name.as_str())),
+                            ty: param.selector_type().into_owned(),
+                            value: json_abi_value(value, param, &self.labels),
+                        });
                     }
-                    Err(_) => return Some((name, "...".into())),
                 }
+                return (Some(name), Some(args));
             }
         }
-        None
+        (None, None)
     }
 
-    /// Decode a `Log(string, ...)` event into a simple log message.
-    ///
-    /// Returns `None` if the log is not a recognized `Log` event.
-    pub fn decode_log_event(&self, log: &revm::primitives::Log) -> Option<String> {
+    /// Decode a `Log(...)` cheatcode event into its message and typed value.
+    pub fn decode_log_event_value(&self, log: &revm::primitives::Log) -> Option<DecodedLogEvent> {
+        // 1. Match the event topic against known cheatcode log signatures.
         let topics = log.data.topics();
-        if topics.is_empty() {
-            return None;
-        }
-        let topic0 = topics[0];
+        let topic0 = topics.first().copied()?;
+        let data = log.data.data.as_ref();
 
         const LOG_STRING: B256 =
             b256!("0xcf34ef537ac33ee1ac626ca1587a0a7e8e51561e5514f8cb36afa1c5102b3bab");
@@ -1297,173 +1298,150 @@ impl TraceContext {
         const LOG_STRING_BOOL: B256 =
             b256!("0x52dd9d08c343f72c69027ade2a075f6242dba2eeca3a3c61bfd8d00d32f6bd20");
 
-        let data = log.data.data.as_ref();
-
+        // 2. Decode a single message or a message plus a typed value.
         if topic0 == LOG_STRING {
-            let Ok(DynSolValue::String(msg)) = DynSolType::String.abi_decode(data) else {
+            let Ok(DynSolValue::String(message)) = DynSolType::String.abi_decode(data) else {
                 return None;
             };
-            return Some(msg);
+            return Some(DecodedLogEvent {
+                message,
+                value: None,
+            });
         }
-
-        let ty = match topic0 {
-            t if t == LOG_STRING_STRING => {
-                DynSolType::Tuple(vec![DynSolType::String, DynSolType::String])
-            }
-            t if t == LOG_STRING_UINT256 => {
-                DynSolType::Tuple(vec![DynSolType::String, DynSolType::Uint(256)])
-            }
-            t if t == LOG_STRING_ADDRESS => {
-                DynSolType::Tuple(vec![DynSolType::String, DynSolType::Address])
-            }
-            t if t == LOG_STRING_BYTES => {
-                DynSolType::Tuple(vec![DynSolType::String, DynSolType::Bytes])
-            }
-            t if t == LOG_STRING_BOOL => {
-                DynSolType::Tuple(vec![DynSolType::String, DynSolType::Bool])
-            }
+        let (ty, ty_name) = match topic0 {
+            t if t == LOG_STRING_STRING => (
+                DynSolType::Tuple(vec![DynSolType::String, DynSolType::String]),
+                "string",
+            ),
+            t if t == LOG_STRING_UINT256 => (
+                DynSolType::Tuple(vec![DynSolType::String, DynSolType::Uint(256)]),
+                "uint256",
+            ),
+            t if t == LOG_STRING_ADDRESS => (
+                DynSolType::Tuple(vec![DynSolType::String, DynSolType::Address]),
+                "address",
+            ),
+            t if t == LOG_STRING_BYTES => (
+                DynSolType::Tuple(vec![DynSolType::String, DynSolType::Bytes]),
+                "bytes",
+            ),
+            t if t == LOG_STRING_BOOL => (
+                DynSolType::Tuple(vec![DynSolType::String, DynSolType::Bool]),
+                "bool",
+            ),
             _ => return None,
         };
-
         let Ok(DynSolValue::Tuple(values)) = ty.abi_decode_sequence(data) else {
             return None;
         };
         if values.len() != 2 {
             return None;
         }
-        let msg = match &values[0] {
-            DynSolValue::String(s) => s.clone(),
-            _ => return None,
+        let DynSolValue::String(message) = &values[0] else {
+            return None;
         };
-        let val = format_value(&values[1], &self.labels);
-        Some(format!("{msg}{val}"))
+        Some(DecodedLogEvent {
+            message: message.clone(),
+            value: Some(DecodedValue {
+                name: None,
+                ty: ty_name.into(),
+                value: json_value(&values[1], &self.labels),
+            }),
+        })
     }
 
-    /// Decode a revert reason from its output data.
-    pub fn decode_revert(&self, data: &Bytes) -> String {
+    /// Decode revert data into a structured reason.
+    pub fn decode_revert_value(&self, data: &Bytes) -> DecodedRevert {
+        // 1. Treat empty return data as a plain revert.
         if data.is_empty() {
-            return "reverted".into();
+            return DecodedRevert::Empty;
         }
+        let sel: [u8; 4] = data[..4].try_into().unwrap_or_default();
 
-        // Try generic Error(string) first
-        if data.len() >= 4 {
-            let sel: [u8; 4] = data[..4].try_into().unwrap_or_default();
-            if sel == [0x08, 0xc3, 0x79, 0xa0]
-                && let Ok(revert) = alloy_sol_types::Revert::abi_decode(data)
-            {
-                return revert.reason;
-            }
+        // 2. Decode standard Error(string) and Panic(uint256) reverts.
+        if sel == [0x08, 0xc3, 0x79, 0xa0]
+            && let Ok(revert) = alloy_sol_types::Revert::abi_decode(data)
+        {
+            return DecodedRevert::Error {
+                message: revert.reason,
+            };
         }
-
-        // Try Solidity panic
-        if data.len() >= 4 {
-            let sel: [u8; 4] = data[..4].try_into().unwrap_or_default();
-            if sel == [0x4e, 0x48, 0x7b, 0x71]
-                && let Ok(panic) = alloy_sol_types::Panic::abi_decode(data)
-            {
-                let msg = match panic.kind() {
-                    Some(kind) => match kind {
-                        alloy_sol_types::PanicKind::Generic => "generic panic",
-                        alloy_sol_types::PanicKind::Assert => "assertion failed",
-                        alloy_sol_types::PanicKind::UnderOverflow => {
-                            "arithmetic overflow/underflow"
-                        }
-                        alloy_sol_types::PanicKind::DivisionByZero => "division by zero",
-                        alloy_sol_types::PanicKind::EnumConversionError => "enum conversion error",
-                        alloy_sol_types::PanicKind::StorageEncodingError => {
-                            "storage encoding error"
-                        }
-                        alloy_sol_types::PanicKind::EmptyArrayPop => "empty array pop",
-                        alloy_sol_types::PanicKind::ArrayOutOfBounds => "array out of bounds",
-                        alloy_sol_types::PanicKind::ResourceError => "resource error",
-                        alloy_sol_types::PanicKind::InvalidInternalFunction => {
-                            "invalid internal function"
-                        }
-                        _ => kind.as_str(),
-                    },
-                    None => "unknown code",
-                };
-                return format!("panic: {msg}");
-            }
-        }
-
-        // Try ABI errors
-        if data.len() >= 4 {
-            let sel: FixedBytes<4> = FixedBytes::new(data[..4].try_into().unwrap_or_default());
-            for abi in &self.abis {
-                for error in abi.errors() {
-                    if error.selector().as_slice() == sel.as_slice() {
-                        if error.inputs.is_empty() {
-                            return format!("{}()", error.name);
-                        }
-                        let types: Vec<DynSolType> = error
-                            .inputs
-                            .iter()
-                            .filter_map(|p| DynSolType::parse(&p.selector_type()).ok())
-                            .collect();
-                        if types.is_empty() {
-                            return format!("{}(...)", error.name);
-                        }
-                        let tuple = DynSolType::Tuple(types);
-                        match tuple.abi_decode_params(&data[4..]) {
-                            Ok(DynSolValue::Tuple(values)) => {
-                                return format!(
-                                    "{}({})",
-                                    error.name,
-                                    format_abi_args(&values, &error.inputs, &self.labels)
-                                );
-                            }
-                            Ok(other) => {
-                                return format!(
-                                    "{}({})",
-                                    error.name,
-                                    format_abi_args(&[other], &error.inputs, &self.labels)
-                                );
-                            }
-                            Err(_) => {
-                                return format!("{}(...)", error.name);
-                            }
-                        }
-                    }
+        if sel == [0x4e, 0x48, 0x7b, 0x71]
+            && let Ok(panic) = alloy_sol_types::Panic::abi_decode(data)
+        {
+            let kind = match panic.kind() {
+                Some(alloy_sol_types::PanicKind::Generic) => "generic panic",
+                Some(alloy_sol_types::PanicKind::Assert) => "assertion failed",
+                Some(alloy_sol_types::PanicKind::UnderOverflow) => "arithmetic overflow/underflow",
+                Some(alloy_sol_types::PanicKind::DivisionByZero) => "division by zero",
+                Some(alloy_sol_types::PanicKind::EnumConversionError) => "enum conversion error",
+                Some(alloy_sol_types::PanicKind::StorageEncodingError) => "storage encoding error",
+                Some(alloy_sol_types::PanicKind::EmptyArrayPop) => "empty array pop",
+                Some(alloy_sol_types::PanicKind::ArrayOutOfBounds) => "array out of bounds",
+                Some(alloy_sol_types::PanicKind::ResourceError) => "resource error",
+                Some(alloy_sol_types::PanicKind::InvalidInternalFunction) => {
+                    "invalid internal function"
                 }
+                Some(kind) => kind.as_str(),
+                None => "unknown code",
             }
+            .to_owned();
+            return DecodedRevert::Panic {
+                code: format!("{:#x}", panic.code),
+                kind,
+            };
         }
 
-        format!("0x{}", hex::encode(data))
-    }
-}
+        // 3. Decode explicit broken invariant reports.
+        if sel == [0xc4, 0xb3, 0xd9, 0x8f]
+            && let Ok(broken) = BrokenInvariantError::abi_decode(data)
+        {
+            return DecodedRevert::BrokenInvariant {
+                id: broken.id,
+                description: broken.description,
+            };
+        }
 
-pub(super) fn format_value(v: &DynSolValue, labels: &HashMap<Address, String>) -> String {
-    match v {
-        DynSolValue::Bool(b) => format!("{b}"),
-        DynSolValue::Uint(n, _) => format!("{n}"),
-        DynSolValue::Int(n, _) => format!("{n}"),
-        DynSolValue::Address(a) => {
-            if let Some(label) = labels.get(a) {
-                format!("{label}: [{a}]")
+        // 4. Decode custom errors from the registered ABIs.
+        let error = self.abis.iter().find_map(|abi| {
+            abi.errors()
+                .find(|error| error.selector().as_slice() == sel)
+        });
+        if let Some(error) = error {
+            let types: Vec<DynSolType> = error
+                .inputs
+                .iter()
+                .filter_map(|p| DynSolType::parse(&p.selector_type()).ok())
+                .collect();
+            let args = if types.is_empty() {
+                Vec::new()
             } else {
-                format!("{a}")
-            }
+                match DynSolType::Tuple(types).abi_decode_params(&data[4..]) {
+                    Ok(DynSolValue::Tuple(values)) => {
+                        decode_params(&values, &error.inputs, &self.labels)
+                    }
+                    Ok(other) => decode_params(&[other], &error.inputs, &self.labels),
+                    Err(_) => Vec::new(),
+                }
+            };
+            return DecodedRevert::CustomError {
+                name: error.name.clone(),
+                arguments: args,
+            };
         }
-        DynSolValue::String(s) => format!("\"{s}\""),
-        DynSolValue::Bytes(b) => format!("0x{}", hex::encode(b)),
-        DynSolValue::FixedBytes(b, _) => format!("0x{}", hex::encode(b)),
-        DynSolValue::Array(arr) | DynSolValue::FixedArray(arr) => {
-            let inner: Vec<String> = arr.iter().map(|v| format_value(v, labels)).collect();
-            format!("[{inner}]", inner = inner.join(", "))
+
+        // 5. Preserve undecodable revert bytes as hex.
+        DecodedRevert::Unknown {
+            data: format!("0x{}", hex::encode(data)),
         }
-        DynSolValue::Tuple(vals) => {
-            let inner: Vec<String> = vals.iter().map(|v| format_value(v, labels)).collect();
-            format!("({inner})", inner = inner.join(", "))
-        }
-        _ => format!("{v:?}"),
     }
 }
 
-/// Trait abstracting over ABI parameter types so that [`format_abi_value`]
+/// Trait abstracting over ABI parameter types so that [`json_abi_value`]
 /// can be reused for both function parameters and event parameters.
 pub(super) trait FormatParam {
     fn name(&self) -> &str;
+    fn selector_type(&self) -> String;
     fn is_struct(&self) -> bool;
     fn internal_type(&self) -> Option<&InternalType>;
     fn components(&self) -> &[Param];
@@ -1472,6 +1450,9 @@ pub(super) trait FormatParam {
 impl FormatParam for Param {
     fn name(&self) -> &str {
         Param::name(self)
+    }
+    fn selector_type(&self) -> String {
+        Param::selector_type(self).into_owned()
     }
     fn is_struct(&self) -> bool {
         Param::is_struct(self)
@@ -1488,6 +1469,9 @@ impl FormatParam for EventParam {
     fn name(&self) -> &str {
         &self.name
     }
+    fn selector_type(&self) -> String {
+        EventParam::selector_type(self).into_owned()
+    }
     fn is_struct(&self) -> bool {
         EventParam::is_struct(self)
     }
@@ -1499,62 +1483,96 @@ impl FormatParam for EventParam {
     }
 }
 
-/// Format a single decoded value using ABI parameter metadata so that structs
-/// are rendered with their type name and field names.
-pub(super) fn format_abi_value(
-    value: &DynSolValue,
-    param: &impl FormatParam,
-    labels: &HashMap<Address, String>,
-) -> String {
-    match value {
+/// Convert a decoded ABI value into structured JSON without display formatting.
+fn json_value(v: &DynSolValue, labels: &HashMap<Address, String>) -> Value {
+    match v {
+        DynSolValue::Bool(b) => Value::Bool(*b),
+        DynSolValue::Uint(n, _) => Value::String(n.to_string()),
+        DynSolValue::Int(n, _) => Value::String(n.to_string()),
+        DynSolValue::Address(a) => json!({
+            "address": a.to_checksum(None),
+            "label": labels.get(a),
+        }),
+        DynSolValue::String(s) => Value::String(s.clone()),
+        DynSolValue::Bytes(b) => Value::String(format!("0x{}", hex::encode(b))),
+        DynSolValue::FixedBytes(b, _) => Value::String(format!("0x{}", hex::encode(b.as_slice()))),
+        DynSolValue::Array(arr) | DynSolValue::FixedArray(arr) => {
+            Value::Array(arr.iter().map(|item| json_value(item, labels)).collect())
+        }
         DynSolValue::Tuple(vals) => {
-            if param.is_struct() {
-                let name = param
-                    .internal_type()
-                    .and_then(|it| it.as_struct())
-                    .map(|(_, n)| n.split('[').next().unwrap_or(n))
-                    .unwrap_or("tuple");
-                let inner: Vec<String> = vals
-                    .iter()
-                    .zip(param.components().iter())
-                    .map(|(v, p)| format!("{}: {}", p.name(), format_abi_value(v, p, labels)))
-                    .collect();
-                format!("{}({{ {inner} }})", name, inner = inner.join(", "))
-            } else {
-                let inner: Vec<String> = vals
-                    .iter()
-                    .zip(param.components().iter())
-                    .map(|(v, p)| format_abi_value(v, p, labels))
-                    .collect();
-                format!("({inner})", inner = inner.join(", "))
-            }
+            Value::Array(vals.iter().map(|item| json_value(item, labels)).collect())
         }
-        DynSolValue::Array(vals) | DynSolValue::FixedArray(vals) => {
-            let inner: Vec<String> = vals
-                .iter()
-                .map(|v| format_abi_value(v, param, labels))
-                .collect();
-            format!("[{inner}]", inner = inner.join(", "))
-        }
-        _ => format_value(value, labels),
+        _ => Value::String(format!("{v:?}")),
     }
 }
 
-/// Format a list of decoded values using ABI parameter metadata.
-pub(super) fn format_abi_args(
+/// Convert a decoded ABI value using parameter metadata for struct field names.
+fn json_abi_value(
+    v: &DynSolValue,
+    param: &impl FormatParam,
+    labels: &HashMap<Address, String>,
+) -> Value {
+    match v {
+        DynSolValue::Tuple(vals) if param.is_struct() => {
+            let name = param
+                .internal_type()
+                .and_then(|it| it.as_struct())
+                .map(|(_, n)| n.split('[').next().unwrap_or(n))
+                .unwrap_or("tuple");
+            let fields: serde_json::Map<String, Value> = vals
+                .iter()
+                .zip(param.components().iter())
+                .map(|(item, field)| (field.name().to_owned(), json_abi_value(item, field, labels)))
+                .collect();
+            json!({ "type": name, "fields": fields })
+        }
+        DynSolValue::Array(vals) | DynSolValue::FixedArray(vals) => Value::Array(
+            vals.iter()
+                .map(|item| json_abi_value(item, param, labels))
+                .collect(),
+        ),
+        DynSolValue::Tuple(vals) => Value::Array(
+            vals.iter()
+                .zip(param.components().iter())
+                .map(|(item, field)| json_abi_value(item, field, labels))
+                .collect(),
+        ),
+        _ => json_value(v, labels),
+    }
+}
+
+/// Pair decoded values with their ABI parameter definitions.
+fn decode_params(
     values: &[DynSolValue],
     params: &[impl FormatParam],
     labels: &HashMap<Address, String>,
-) -> String {
-    if values.is_empty() {
-        return String::new();
-    }
+) -> Vec<DecodedValue> {
     values
         .iter()
         .zip(params.iter())
-        .map(|(v, p)| format_abi_value(v, p, labels))
-        .collect::<Vec<String>>()
-        .join(", ")
+        .map(|(value, param)| DecodedValue {
+            name: (!param.name().is_empty()).then(|| param.name().to_owned()),
+            ty: param.selector_type(),
+            value: json_abi_value(value, param, labels),
+        })
+        .collect()
+}
+
+/// Pair inferred values with their Solidity types when no ABI is available.
+fn decode_inferred_values(
+    values: &[DynSolValue],
+    types: &[DynSolType],
+    labels: &HashMap<Address, String>,
+) -> Vec<DecodedValue> {
+    values
+        .iter()
+        .zip(types.iter())
+        .map(|(value, ty)| DecodedValue {
+            name: None,
+            ty: ty.to_string(),
+            value: json_value(value, labels),
+        })
+        .collect()
 }
 
 type SolcLinkReferences = HashMap<String, HashMap<String, Vec<solc::LinkReference>>>;
@@ -1912,12 +1930,13 @@ mod tests {
 
     use alloy_primitives::{Address, B256, U256, keccak256};
     use revm::primitives::{Bytes, Log, LogData};
+    use serde_json::json;
 
     use crate::cli::HarnessId;
     use crate::compilers::solc::{Solc, SolcOutput};
     use crate::evm::cheatcode::VM_ADDRESS;
 
-    use super::TraceContext;
+    use super::{DecodedValue, TraceContext};
 
     fn compile_fixture(root: &str, target: &str) -> SolcOutput {
         let id = HarnessId::try_from(target).unwrap();
@@ -2025,9 +2044,34 @@ mod tests {
             )
             .unwrap(),
         };
-        let (name, args) = ctx.decode_event(&log);
+        let (name, args) = ctx.decode_event_values(&log);
         assert_eq!(name.as_deref(), Some("Transfer"));
-        assert!(args.contains("value: 1000"), "unexpected args: {args}");
+        assert_eq!(
+            args,
+            Some(vec![
+                DecodedValue {
+                    name: Some("from".into()),
+                    ty: "address".into(),
+                    value: json!({
+                        "address": from.to_checksum(None),
+                        "label": null,
+                    }),
+                },
+                DecodedValue {
+                    name: Some("to".into()),
+                    ty: "address".into(),
+                    value: json!({
+                        "address": to.to_checksum(None),
+                        "label": null,
+                    }),
+                },
+                DecodedValue {
+                    name: Some("value".into()),
+                    ty: "uint256".into(),
+                    value: json!("1000"),
+                },
+            ])
+        );
     }
 
     /// An event outside the common set stays raw when no artifact declares it.
@@ -2041,8 +2085,8 @@ mod tests {
                 .unwrap(),
         };
 
-        let (name, args) = ctx.decode_event(&log);
+        let (name, args) = ctx.decode_event_values(&log);
         assert_eq!(name, None);
-        assert!(args.starts_with("0x"), "raw args expected: {args}");
+        assert_eq!(args, None);
     }
 }

@@ -7,16 +7,22 @@ use alloy_dyn_abi::{DynSolType, DynSolValue};
 use alloy_primitives::{B256, I256, U256, keccak256};
 use revm::interpreter::CallScheme;
 use revm::primitives::{Address, Bytes, Log};
+use serde_json::Value;
 
-pub use context::{StorageChangeInfo, TraceContext};
+pub use context::{DecodedLogEvent, DecodedRevert, DecodedValue, StorageChangeInfo, TraceContext};
+pub use data::{
+    AddressLabel, CallContext, CallData, CallKind, CallResult, CreatedContract, EventData,
+    StorageChangeData, TraceData, TraceDataDisplay,
+};
 pub use evmole::Evmole;
 pub use inspector::Inspector;
-pub use writer::ExecutionTraceWriter;
+pub use writer::{ExecutionTraceWriter, TraceFiles};
 
 use crate::evm::cheatcode::VM_ADDRESS;
 
 mod common_events;
 mod context;
+mod data;
 mod evmole;
 mod inspector;
 mod writer;
@@ -139,81 +145,103 @@ impl StorageType {
         }
     }
 
-    /// Format a raw storage slot value according to this type.
+    /// Extract the bytes belonging to one packed variable from a slot word.
+    fn extract_slice(value: U256, offset: usize, bytes: usize) -> U256 {
+        if offset == 0 && bytes >= 32 {
+            return value;
+        }
+        let shifted = value >> (offset * 8);
+        let mask = (U256::from(1) << (bytes * 8)) - U256::from(1);
+        shifted & mask
+    }
+
+    /// Solidity type name used for structured JSON and log rendering.
+    pub fn type_name(&self) -> String {
+        match self {
+            Self::Bool => "bool".into(),
+            Self::Uint(bits) => format!("uint{bits}"),
+            Self::Int(bits) => format!("int{bits}"),
+            Self::Address => "address".into(),
+            Self::FixedBytes(size) => format!("bytes{size}"),
+            Self::DynamicBytes => "bytes".into(),
+            Self::String => "string".into(),
+            Self::Array { element, len } => {
+                let suffix = len.map(|n| n.to_string()).unwrap_or_default();
+                format!("{}[{suffix}]", element.type_name())
+            }
+            Self::Mapping | Self::Struct => "tuple".into(),
+        }
+    }
+
+    /// Decode one raw storage slot value into a structured JSON value.
     ///
     /// `offset` is the byte offset within the 32-byte word, and `bytes` is the
     /// number of bytes this variable occupies, so that packed storage slots are
-    /// rendered correctly.
-    pub fn format_value(&self, value: U256, offset: usize, bytes: usize) -> String {
-        let extracted = if offset == 0 && bytes >= 32 {
-            value
-        } else {
-            let shifted = value >> (offset * 8);
-            let mask = (U256::from(1) << (bytes * 8)) - U256::from(1);
-            shifted & mask
-        };
+    /// decoded correctly. Large integers stay decimal strings.
+    pub fn decode_value(&self, value: U256, offset: usize, bytes: usize) -> Value {
+        let extracted = Self::extract_slice(value, offset, bytes);
         match self {
-            Self::Bool => {
-                if extracted.is_zero() {
-                    "false".into()
-                } else {
-                    "true".into()
-                }
-            }
+            Self::Bool => Value::Bool(!extracted.is_zero()),
             Self::Address => {
                 let bytes = extracted.to_be_bytes::<32>();
-                let addr = Address::from_slice(&bytes[12..]);
-                addr.to_checksum(None)
+                Value::String(Address::from_slice(&bytes[12..]).to_checksum(None))
             }
-            Self::FixedBytes(_) | Self::DynamicBytes => {
-                let bytes = extracted.to_be_bytes::<32>();
-                let hex_str = hex::encode(bytes);
-                let trimmed = hex_str.trim_start_matches('0');
-                if trimmed.is_empty() {
-                    "0x00".into()
-                } else {
-                    format!("0x{trimmed}")
-                }
-            }
+            Self::FixedBytes(_) | Self::DynamicBytes => Value::String(Self::trimmed_hex(extracted)),
             Self::String => {
                 let bytes = value.to_be_bytes::<32>();
                 let low_byte = bytes[31];
                 if low_byte & 1 == 0 {
-                    // Short string: length = low_byte / 2, data in high 31 bytes
                     let len = (low_byte / 2) as usize;
                     if len == 0 {
-                        return "\"\"".into();
+                        return Value::String(String::new());
                     }
-                    let data = &bytes[..len];
-                    if let Ok(s) = std::str::from_utf8(data) {
-                        return format!("\"{s}\"");
+                    if let Ok(s) = std::str::from_utf8(&bytes[..len]) {
+                        return Value::String(s.to_owned());
                     }
                 }
-                // Long string or invalid UTF-8: fall back to hex
-                let hex_str = hex::encode(bytes);
-                let trimmed = hex_str.trim_start_matches('0');
-                if trimmed.is_empty() {
-                    "0x00".into()
-                } else {
-                    format!("0x{trimmed}")
-                }
+                Value::String(Self::trimmed_hex(U256::from_be_bytes(bytes)))
             }
             Self::Int(bits) => {
                 let bits = *bits;
-                if bits < 256 {
+                let signed = if bits < 256 {
                     let mask = U256::from(1).wrapping_shl(bits);
                     let half = U256::from(1).wrapping_shl(bits - 1);
                     if extracted >= half {
-                        let neg = mask - extracted;
-                        return format!("-{neg}");
+                        -(I256::from_raw(mask - extracted))
+                    } else {
+                        I256::from_raw(extracted)
                     }
-                }
-                let i = I256::from_raw(extracted);
-                format!("{i}")
+                } else {
+                    I256::from_raw(extracted)
+                };
+                Value::String(signed.to_string())
             }
             Self::Uint(_) | Self::Array { .. } | Self::Mapping | Self::Struct => {
-                format!("{extracted}")
+                Value::String(extracted.to_string())
             }
+        }
+    }
+
+    /// Render one raw storage slot value as display text.
+    pub fn format_value(&self, value: U256, offset: usize, bytes: usize) -> String {
+        match self.decode_value(value, offset, bytes) {
+            Value::Bool(flag) => flag.to_string(),
+            Value::String(text) if matches!(self, Self::String) && !text.starts_with("0x") => {
+                format!("\"{text}\"")
+            }
+            Value::String(text) => text,
+            other => other.to_string(),
+        }
+    }
+
+    /// Render a 32-byte word as trimmed `0x` prefixed hex.
+    fn trimmed_hex(value: U256) -> String {
+        let hex_str = hex::encode(value.to_be_bytes::<32>());
+        let trimmed = hex_str.trim_start_matches('0');
+        if trimmed.is_empty() {
+            "0x00".into()
+        } else {
+            format!("0x{trimmed}")
         }
     }
 }
@@ -335,15 +363,6 @@ impl MappingSlots {
         None
     }
 
-    /// Return the parent slot (where the length is stored) for a recorded
-    /// dynamic array data area start, or `None` if unknown.
-    pub fn array_start_parent(
-        &self,
-        slot: alloy_primitives::B256,
-    ) -> Option<alloy_primitives::B256> {
-        self.array_starts.get(&slot).copied()
-    }
-
     /// Iterate over all recorded array data starts.
     pub fn array_start_entries(
         &self,
@@ -383,41 +402,21 @@ impl Trace {
 
     /// Return a [`Display`](fmt::Display)-able view of this trace using the
     /// given [`TraceContext`] for labels and ABI decoding.
-    pub fn display_with<'a>(&'a self, ctx: &'a TraceContext) -> TraceDisplay<'a> {
-        self.display_impl(ctx, false)
-    }
-
-    /// Return a compact [`Display`](fmt::Display)-able view of this trace:
-    /// call context and storage changes are omitted. Used for stderr output,
-    /// where the full trace would be too noisy.
-    pub fn display_compact_with<'a>(&'a self, ctx: &'a TraceContext) -> TraceDisplay<'a> {
-        self.display_impl(ctx, true)
+    pub fn display_with(&self, ctx: &TraceContext) -> TraceDisplay {
+        TraceDisplay {
+            data: TraceData::new(self, ctx),
+            compact: false,
+            logs_only: false,
+        }
     }
 
     /// Return a [`Display`](fmt::Display)-able view of only the log events in
     /// this trace, decoded with the given [`TraceContext`].
-    pub fn display_logs_with<'a>(&'a self, ctx: &'a TraceContext) -> TraceDisplay<'a> {
-        let mut display = self.display_impl(ctx, true);
-        display.logs_only = true;
-        display
-    }
-
-    fn display_impl<'a>(&'a self, ctx: &'a TraceContext, compact: bool) -> TraceDisplay<'a> {
-        let mut labels = HashMap::new();
-        let mut evmole = HashMap::new();
-        for root in &self.roots {
-            Self::collect_create_labels(root, ctx, &mut labels);
-            Self::collect_vm_labels(root, &mut labels);
-            Self::collect_code_hash_labels(root, ctx, &mut labels);
-            Self::collect_evmole(root, &mut evmole);
-        }
+    pub fn display_logs_with(&self, ctx: &TraceContext) -> TraceDisplay {
         TraceDisplay {
-            trace: self,
-            ctx,
-            labels,
-            compact,
-            evmole,
-            logs_only: false,
+            data: TraceData::new(self, ctx),
+            compact: true,
+            logs_only: true,
         }
     }
 
@@ -495,391 +494,20 @@ impl Trace {
     }
 }
 
-/// A [`Display`](fmt::Display) wrapper for a [`Trace`] backed by a
-/// [`TraceContext`].
-pub struct TraceDisplay<'a> {
-    trace: &'a Trace,
-    ctx: &'a TraceContext,
-    labels: HashMap<Address, String>,
+/// A [`Display`](fmt::Display) wrapper for decoded [`TraceData`].
+pub struct TraceDisplay {
+    data: TraceData,
     /// Omit call context and storage changes.
     compact: bool,
-    evmole: HashMap<B256, Evmole>,
     /// Render only the decoded log events, without the call tree.
     logs_only: bool,
 }
 
-impl<'a> fmt::Display for TraceDisplay<'a> {
+impl fmt::Display for TraceDisplay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.logs_only {
-            for (i, root) in self.trace.roots.iter().enumerate() {
-                if i > 0 {
-                    writeln!(f)?;
-                }
-                // The root frame line carries the 1-based call counter; the
-                // revert outcome is visible in its result line.
-                self.write_frame(f, root, None, &[], Some(i + 1))?;
-            }
-        }
-
-        let mut logs = Vec::new();
-        for root in &self.trace.roots {
-            self.collect_log_events(root, &mut logs);
-        }
-        if !logs.is_empty() {
-            if self.logs_only {
-                // Two newlines keep the entries readable below the `trace:`
-                // prefix line.
-                writeln!(f)?;
-                writeln!(f)?;
-            } else {
-                writeln!(f)?;
-                writeln!(f, "Logs:")?;
-            }
-            for log in logs {
-                writeln!(f, "  {log}")?;
-            }
-        }
-
-        Ok(())
-    }
-}
-
-impl<'a> TraceDisplay<'a> {
-    /// Append vertical bars at `cols` (display columns), then spaces up to
-    /// `target`, tracking the running display position.
-    fn append_tree_prefix(buf: &mut String, cols: &[usize], target: usize) {
-        let mut pos = 0;
-        for &col in cols {
-            buf.push_str(&" ".repeat(col.saturating_sub(pos)));
-            buf.push('│');
-            pos = col + 1;
-        }
-        buf.push_str(&" ".repeat(target.saturating_sub(pos)));
-    }
-
-    fn write_frame(
-        &self,
-        f: &mut fmt::Formatter<'_>,
-        frame: &CallFrame,
-        parent: Option<&CallFrame>,
-        ancestor_cols: &[usize],
-        call_index: Option<usize>,
-    ) -> fmt::Result {
-        // Frame line prefix: vertical bars at each ancestor's children
-        // column, then the branch glyph at this frame's own column (the
-        // parent's children column). Root frames carry the call counter.
-        let branch_col = ancestor_cols.last().copied();
-        let mut prefix = String::new();
-        if let Some(col) = branch_col {
-            Self::append_tree_prefix(&mut prefix, &ancestor_cols[..ancestor_cols.len() - 1], col);
-            prefix.push_str("├─ ");
-        } else if let Some(index) = call_index {
-            prefix.push_str(&format!("[{index}] "));
-        }
-
-        // Column at which this frame's name starts; children and
-        // pseudo-children branch under it.
-        let gas_len = frame.gas_used.to_string().len();
-        let name_col = match branch_col {
-            Some(col) => col + gas_len + 6,
-            None => prefix.len() + gas_len + 3,
-        };
-
-        // Write the frame line
-        let label = {
-            // For delegatecall/callcode the executing code belongs to
-            // code_address (the implementation), not address (the proxy).
-            let resolve_addr = match (&frame.code_address, &frame.address) {
-                (Some(ca), Some(a)) if ca != a => Some(ca),
-                _ => frame.address.as_ref(),
-            };
-            resolve_addr.map(|addr| {
-                self.labels
-                    .get(addr)
-                    .map(|s| s.as_str())
-                    .or_else(|| self.ctx.get_label(addr))
-                    .map(|s| s.into())
-                    .unwrap_or_else(|| addr.to_checksum(None))
-            })
-        };
-
-        if matches!(frame.kind, CallFrameKind::Create) {
-            let label = self
-                .ctx
-                .resolve_by_bytecode(&frame.output)
-                .or_else(|| {
-                    frame
-                        .address
-                        .and_then(|addr| self.labels.get(&addr).map(|s| s.as_str()))
-                })
-                .or_else(|| frame.address.and_then(|addr| self.ctx.get_label(&addr)))
-                .unwrap_or("<unknown>");
-            let addr = frame
-                .address
-                .map(|a| format!("{a}"))
-                .unwrap_or_else(|| "unknown".into());
-            writeln!(f, "{prefix}[{}] → new {label}@{addr}", frame.gas_used)?;
-        } else {
-            let addr = label.as_deref().unwrap_or("unknown");
-            let selector = if frame.input.len() >= 4 {
-                format!("0x{}", hex::encode(&frame.input[..4]))
-            } else {
-                format!("0x{}", hex::encode(&frame.input))
-            };
-            let evmole = frame
-                .code_bytes
-                .as_ref()
-                .and_then(|code| self.evmole.get(&keccak256(code)));
-            let (func_name, args) = self.ctx.decode_call(&frame.input, evmole);
-            let func_name = func_name.unwrap_or(&selector);
-            let scheme_suffix = match frame.kind {
-                CallFrameKind::Call(CallScheme::StaticCall) => " [staticcall]",
-                CallFrameKind::Call(CallScheme::DelegateCall) => " [delegatecall]",
-                CallFrameKind::Call(CallScheme::CallCode) => " [callcode]",
-                _ => "",
-            };
-            writeln!(
-                f,
-                "{prefix}[{}] {addr}::{func_name}({args}){scheme_suffix}",
-                frame.gas_used
-            )?;
-        }
-
-        // Call context is omitted in compact traces.
-        if !self.compact {
-            // Build prefixes for call context / call context changes
-            let mut meta_prefix = String::new();
-            Self::append_tree_prefix(&mut meta_prefix, ancestor_cols, name_col);
-            meta_prefix.push_str("├─ ");
-
-            let mut meta_detail_prefix = String::new();
-            Self::append_tree_prefix(&mut meta_detail_prefix, ancestor_cols, name_col);
-            meta_detail_prefix.push_str("│   ");
-
-            // Compute which fields differ from the parent (if any).
-            match parent {
-                None => {
-                    // Root frame: show full call context.
-                    writeln!(f, "{meta_prefix} call context:")?;
-                    let caller_label = self
-                        .labels
-                        .get(&frame.caller)
-                        .map(|s| s.as_str())
-                        .or_else(|| self.ctx.get_label(&frame.caller))
-                        .map(|s| format!("{s} [{}]", frame.caller.to_checksum(None)))
-                        .unwrap_or_else(|| frame.caller.to_checksum(None));
-                    writeln!(f, "{meta_detail_prefix}@ msg.sender: {caller_label}")?;
-                    writeln!(f, "{meta_detail_prefix}@ msg.value: {}", frame.value)?;
-                    writeln!(
-                        f,
-                        "{meta_detail_prefix}@ block.timestamp: {}",
-                        frame.timestamp
-                    )?;
-                    writeln!(f, "{meta_detail_prefix}@ block.number: {}", frame.number)?;
-                }
-                Some(parent_frame) => {
-                    // Child frame: only show fields that differ from the parent.
-                    let sender_diff = frame.caller != parent_frame.caller;
-                    let value_diff = frame.value != parent_frame.value;
-                    let timestamp_diff = frame.timestamp != parent_frame.timestamp;
-                    let number_diff = frame.number != parent_frame.number;
-                    let any_diff = sender_diff || value_diff || timestamp_diff || number_diff;
-
-                    if any_diff {
-                        writeln!(f, "{meta_prefix} call context changes:")?;
-                        if sender_diff {
-                            let caller_label = self
-                                .labels
-                                .get(&frame.caller)
-                                .map(|s| s.as_str())
-                                .or_else(|| self.ctx.get_label(&frame.caller))
-                                .map(|s| format!("{s} [{}]", frame.caller.to_checksum(None)))
-                                .unwrap_or_else(|| frame.caller.to_checksum(None));
-                            writeln!(f, "{meta_detail_prefix}@ msg.sender: {caller_label}")?;
-                        }
-                        if value_diff {
-                            writeln!(f, "{meta_detail_prefix}@ msg.value: {}", frame.value)?;
-                        }
-                        if timestamp_diff {
-                            writeln!(
-                                f,
-                                "{meta_detail_prefix}@ block.timestamp: {}",
-                                frame.timestamp
-                            )?;
-                        }
-                        if number_diff {
-                            writeln!(f, "{meta_detail_prefix}@ block.number: {}", frame.number)?;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Write children
-        let mut child_cols = ancestor_cols.to_vec();
-        child_cols.push(name_col);
-        for child in &frame.children {
-            self.write_frame(f, child, Some(frame), &child_cols, None)?;
-        }
-
-        // Write logs as pseudo-children
-        for log in &frame.logs {
-            if self.ctx.decode_log_event(log).is_some() {
-                continue;
-            }
-            let mut log_prefix = String::new();
-            Self::append_tree_prefix(&mut log_prefix, ancestor_cols, name_col);
-            log_prefix.push_str("├─ ");
-            let (name, args) = self.ctx.decode_event(log);
-            let name = name.as_deref().unwrap_or("Log");
-            writeln!(f, "{log_prefix}emit {name}({args})")?;
-        }
-
-        // Write storage changes as pseudo-children; omitted in compact traces.
-        let actual_changes: Vec<&StorageChange> = if self.compact {
-            Vec::new()
-        } else {
-            frame
-                .storage_changes
-                .iter()
-                .filter(|c| c.old_value != c.new_value)
-                .collect()
-        };
-        if !actual_changes.is_empty() {
-            let mut storage_prefix = String::new();
-            Self::append_tree_prefix(&mut storage_prefix, ancestor_cols, name_col);
-            storage_prefix.push_str("├─ ");
-            writeln!(f, "{storage_prefix} storage changes:")?;
-
-            let mut change_prefix = String::new();
-            Self::append_tree_prefix(&mut change_prefix, ancestor_cols, name_col);
-            change_prefix.push_str("│   ");
-
-            for change in actual_changes {
-                let label = frame.address.and_then(|addr| {
-                    self.labels
-                        .get(&addr)
-                        .map(|s| s.as_str())
-                        .or_else(|| self.ctx.get_label(&addr))
-                });
-                // Resolve the artifact name for storage layout lookup.
-                // Walk the frame hierarchy: delegatecall through libraries
-                // means the executing bytecode may not match the
-                // storage-owning contract.
-                let storage_contract_name = {
-                    let mut name = frame
-                        .code_bytes
-                        .as_ref()
-                        .and_then(|b| self.ctx.resolve_by_bytecode(b))
-                        .filter(|n| self.ctx.has_storage(n));
-                    if name.is_none() {
-                        name = parent
-                            .and_then(|p| p.code_bytes.as_ref())
-                            .and_then(|b| self.ctx.resolve_by_bytecode(b))
-                            .filter(|n| self.ctx.has_storage(n));
-                    }
-                    name
-                };
-                let mapping_slots = frame
-                    .address
-                    .and_then(|addr| self.trace.mapping_slots.get(&addr));
-                let packed_changes = storage_contract_name
-                    .or(label)
-                    .map(|n| {
-                        self.ctx.resolve_storage_changes(
-                            n,
-                            &change.slot,
-                            change.old_value,
-                            change.new_value,
-                            mapping_slots,
-                        )
-                    })
-                    .unwrap_or_default();
-
-                if packed_changes.is_empty() {
-                    let (name, ty) = storage_contract_name
-                        .or(label)
-                        .and_then(|n| {
-                            let name =
-                                self.ctx
-                                    .resolve_storage_name(n, &change.slot, mapping_slots)?;
-                            let ty = self
-                                .ctx
-                                .resolve_storage_type(n, &change.slot, mapping_slots);
-                            Some((name, ty))
-                        })
-                        .unwrap_or_else(|| (format!("{}", change.slot), None));
-                    let old = ty
-                        .map(|t| t.format_value(change.old_value, 0, 32))
-                        .unwrap_or_else(|| format!("{}", change.old_value));
-                    let new = ty
-                        .map(|t| t.format_value(change.new_value, 0, 32))
-                        .unwrap_or_else(|| format!("{}", change.new_value));
-                    writeln!(f, "{change_prefix}@ {name}: {old} -> {new}")?;
-                } else {
-                    for info in packed_changes {
-                        let old = info
-                            .ty
-                            .format_value(change.old_value, info.offset, info.bytes);
-                        let new = info
-                            .ty
-                            .format_value(change.new_value, info.offset, info.bytes);
-                        writeln!(f, "{change_prefix}@ {}: {old} -> {new}", info.name)?;
-                    }
-                }
-            }
-        }
-
-        // Write result as a pseudo-child
-        let mut result_prefix = String::new();
-        Self::append_tree_prefix(&mut result_prefix, ancestor_cols, name_col);
-        result_prefix.push_str("└─ ");
-
-        if frame.success {
-            if frame.kind == CallFrameKind::Create {
-                let code_len = frame.output.len();
-                if code_len > 0 {
-                    writeln!(f, "{result_prefix}← [return] {code_len} bytes of code")?;
-                } else {
-                    writeln!(f, "{result_prefix}← [stop]")?;
-                }
-            } else {
-                let decoded = self.ctx.decode_return(&frame.input, &frame.output);
-                let out = if let Some(decoded) = decoded {
-                    decoded
-                } else if frame.output.is_empty() {
-                    String::new()
-                } else {
-                    format!("0x{}", hex::encode(&frame.output))
-                };
-                if out.is_empty() {
-                    if is_empty_code_call(frame) {
-                        writeln!(f, "{result_prefix}← [stop] (no code)")?;
-                    } else {
-                        writeln!(f, "{result_prefix}← [stop]")?;
-                    }
-                } else {
-                    writeln!(f, "{result_prefix}← [return] {out}")?;
-                }
-            }
-        } else {
-            let revert = empty_code_revert_reason(frame)
-                .unwrap_or_else(|| self.ctx.decode_revert(&frame.output));
-            writeln!(f, "{result_prefix}← [revert] {revert}")?;
-        }
-
-        Ok(())
-    }
-
-    fn collect_log_events(&self, frame: &CallFrame, logs: &mut Vec<String>) {
-        for log in &frame.logs {
-            if let Some(msg) = self.ctx.decode_log_event(log) {
-                logs.push(msg);
-            }
-        }
-        for child in &frame.children {
-            self.collect_log_events(child, logs);
-        }
+        self.data
+            .display_with_options(self.compact, self.logs_only)
+            .fmt(f)
     }
 }
 
@@ -906,12 +534,8 @@ fn is_empty_code_call(frame: &CallFrame) -> bool {
     !revm::precompile::Precompiles::latest().contains(&addr)
 }
 
-/// Prefer a clear reason when an empty revert follows a call to an empty account.
-///
-/// Solidity high-level calls to addresses with no code succeed at the EVM level
-/// (empty returndata / STOP) and then the caller reverts with empty data. Without
-/// this, traces only show `reverted`, which hides the missing-contract cause.
-fn empty_code_revert_reason(frame: &CallFrame) -> Option<String> {
+/// Address of the empty-code child that likely caused an empty revert.
+fn empty_code_revert_address(frame: &CallFrame) -> Option<Address> {
     if !frame.output.is_empty() {
         return None;
     }
@@ -920,8 +544,7 @@ fn empty_code_revert_reason(frame: &CallFrame) -> Option<String> {
         if !is_empty_code_call(child) {
             return None;
         }
-        let addr = child.address.or(child.code_address)?;
-        Some(format!("no contract code at {}", addr.to_checksum(None)))
+        child.address.or(child.code_address)
     })
 }
 

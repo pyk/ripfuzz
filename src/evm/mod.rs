@@ -27,8 +27,10 @@ pub use forkdb::MockTransport;
 pub use forkdb::RpcStats;
 pub use result::TransactionResult;
 pub use trace::{
-    CallFrame, CallFrameKind, Evmole, ExecutionTraceWriter, StorageChange, StorageChangeInfo,
-    StorageType, Trace, TraceContext, TraceDisplay,
+    AddressLabel, CallContext, CallData, CallFrame, CallFrameKind, CallKind, CallResult,
+    CreatedContract, DecodedLogEvent, DecodedRevert, DecodedValue, EventData, Evmole,
+    ExecutionTraceWriter, StorageChange, StorageChangeData, StorageChangeInfo, StorageType, Trace,
+    TraceContext, TraceData, TraceDataDisplay, TraceDisplay, TraceFiles,
 };
 
 mod chain;

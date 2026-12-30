@@ -114,12 +114,26 @@ fn function_level_invariant_is_reported_in_the_stats_list() {
     );
 
     let run_stem = stats_file.file_stem().unwrap().to_str().unwrap();
-    let trace_names: Vec<String> = std::fs::read_dir(".ripfuzz/traces")
+    let trace_files: Vec<String> = std::fs::read_dir(".ripfuzz/traces")
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with(run_stem))
         .collect();
-    assert_eq!(trace_names.len(), 1, "one trace expected for the campaign");
+    assert_eq!(
+        trace_files.len(),
+        2,
+        "one log and one json trace expected for the campaign"
+    );
+    let log_name = trace_files
+        .iter()
+        .find(|name| name.ends_with(".log"))
+        .expect("trace log must exist");
+    assert!(
+        trace_files
+            .iter()
+            .any(|name| name == &format!("{}.json", log_name.trim_end_matches(".log"))),
+        "the json trace must share the log stem"
+    );
 
     assert_eq!(
         entries[0],
@@ -128,7 +142,7 @@ fn function_level_invariant_is_reported_in_the_stats_list() {
             "description": "total reached 10",
             "level": "function",
             "source": "increment",
-            "trace": format!(".ripfuzz/traces/{}", trace_names[0]),
+            "trace": format!(".ripfuzz/traces/{log_name}"),
         })
     );
 }

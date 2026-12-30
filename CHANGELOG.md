@@ -15,6 +15,12 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
   edges, hits) and `metadata.lcov` with the source-level totals (files,
   functions, lines, and line percentage) from the generated coverage report.
 
+- Execution traces are now saved in both `.log` and `.json` formats under
+  `.ripfuzz/traces`. Both are rendered from one decoded `TraceData` tree, so
+  the JSON form carries the same structured call, event, storage, and result
+  data as the log. Log messages print both the `.log` and `.json` paths for
+  every dumped trace.
+
 ### Changed
 
 - Upgraded solc dependency to v0.3.7

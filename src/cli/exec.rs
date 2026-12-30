@@ -159,11 +159,12 @@ impl Command {
         print_logs(&trace, &trace_context);
 
         // 12. Save the execution trace.
-        let trace_file = trace_writer.write(&trace)?;
+        let files = trace_writer.write(&trace)?;
         info!(
-            "execution trace for {} saved to {}",
+            "execution trace for {} saved to {} and {}",
             script.id(),
-            display_path(&root, &trace_file)
+            display_path(&root, &files.log),
+            display_path(&root, &files.json)
         );
 
         Ok(())
@@ -180,8 +181,12 @@ fn ensure_call_success(
     if success {
         return Ok(());
     }
-    let trace_file = trace_writer.write(trace)?;
-    error!("execution trace: {}", trace_file.display());
+    let files = trace_writer.write(trace)?;
+    error!(
+        "execution trace: {} and {}",
+        files.log.display(),
+        files.json.display()
+    );
     bail!("{message}");
 }
 

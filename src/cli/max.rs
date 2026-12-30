@@ -145,8 +145,12 @@ impl Command {
         info!("deploying harness");
         let deployment = chain.deploy(&max_harness)?;
         if !deployment.result.success {
-            let trace_file = trace_writer.write(&deployment.trace)?;
-            error!("execution trace: {}", trace_file.display());
+            let files = trace_writer.write(&deployment.trace)?;
+            error!(
+                "execution trace: {} and {}",
+                files.log.display(),
+                files.json.display()
+            );
             bail!(
                 "harness contract `{}` deployment failed",
                 max_harness.id().name
@@ -165,8 +169,12 @@ impl Command {
                 .calldata(Bytes::from(setup.selector().as_slice().to_vec()));
             let setup_output = chain.setup(setup_input)?;
             if !setup_output.result.success {
-                let trace_file = trace_writer.write(&setup_output.trace)?;
-                error!("execution trace: {}", trace_file.display());
+                let files = trace_writer.write(&setup_output.trace)?;
+                error!(
+                    "execution trace: {} and {}",
+                    files.log.display(),
+                    files.json.display()
+                );
                 bail!("harness contract `{}` setup failed", max_harness.id().name);
             }
             coverage.merge(&setup_output.coverage);
@@ -188,8 +196,12 @@ impl Command {
             .context("value call result missing")?;
         if !value_result.success {
             let trace = value_output.trace.context("value call trace missing")?;
-            let trace_file = trace_writer.write(&trace)?;
-            error!("execution trace: {}", trace_file.display());
+            let files = trace_writer.write(&trace)?;
+            error!(
+                "execution trace: {} and {}",
+                files.log.display(),
+                files.json.display()
+            );
             bail!(
                 "harness contract `{}` value call failed",
                 max_harness.id().name
@@ -363,11 +375,12 @@ impl Command {
         let trace = summary_output.trace.context("summary call trace missing")?;
         info!("\n{}", trace.display_logs_with(&trace_context));
 
-        let trace_file = trace_writer.write(&trace)?;
+        let files = trace_writer.write(&trace)?;
         info!(
-            "execution trace for {} saved to {}",
+            "execution trace for {} saved to {} and {}",
             max_harness.id(),
-            display_path(&root, &trace_file)
+            display_path(&root, &files.log),
+            display_path(&root, &files.json)
         );
 
         Ok(best)
