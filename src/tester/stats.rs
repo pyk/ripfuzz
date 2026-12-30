@@ -16,6 +16,8 @@
 //! #     duration_secs: 0.0, total_sequences: 0, total_handler_calls: 0,
 //! #     total_invariant_checks: 0, broken_invariants: 0,
 //! #     rpc: ripfuzz::tester::RpcSummary::new(),
+//! #     coverage: ripfuzz::evm::CoverageSummary::default(),
+//! #     lcov: ripfuzz::evm::LcovSummary::default(),
 //! # };
 //! let stats = Stats::new()
 //!     .with_metadata(metadata)
@@ -44,7 +46,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::RunId;
 use crate::compilers::solc::SolcOutput;
-use crate::evm::TransactionResult;
+use crate::evm::{CoverageSummary, LcovSummary, TransactionResult};
 use crate::tester::{BrokenInvariant, BrokenInvariantLevel, StopOnPanic, StopOnRevert};
 
 alloy_sol_types::sol! {
@@ -542,6 +544,10 @@ pub struct StatsMetadata {
     pub broken_invariants: usize,
     /// The RPC cache usage of the fuzzing phase.
     pub rpc: RpcSummary,
+    /// The bytecode-level coverage signals of the fuzzing phase.
+    pub coverage: CoverageSummary,
+    /// The source-level coverage of the generated lcov report.
+    pub lcov: LcovSummary,
 }
 
 /// The serializable fuzzing statistics report.
@@ -1218,6 +1224,22 @@ mod tests {
                 .with_hits(2)
                 .with_misses(1)
                 .with_wait_ns(9),
+            coverage: CoverageSummary {
+                contracts: 1,
+                edges: 120,
+                depths: 12,
+                reverts: 3,
+                jump_edges: 20,
+                hits: 140,
+            },
+            lcov: LcovSummary {
+                files: 4,
+                functions_found: 12,
+                functions_hit: 8,
+                lines_found: 100,
+                lines_hit: 60,
+                line_percent: 60.0,
+            },
         }
     }
 

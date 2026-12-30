@@ -86,6 +86,32 @@ fn function_level_invariant_is_reported_in_the_stats_list() {
         None,
         "the old invariants field must be renamed"
     );
+    let coverage = &report["metadata"]["coverage"];
+    let edges = coverage["edges"].as_u64().expect("edges must be a number");
+    let jump_edges = coverage["jump_edges"]
+        .as_u64()
+        .expect("jump_edges must be a number");
+    assert!(edges > 0, "the campaign must hit bytecode edges");
+    assert_eq!(
+        coverage["hits"].as_u64(),
+        Some(edges + jump_edges),
+        "hits must equal edges plus jump_edges"
+    );
+    let lcov = &report["metadata"]["lcov"];
+    let lines_found = lcov["lines_found"]
+        .as_u64()
+        .expect("lines_found must be a number");
+    let lines_hit = lcov["lines_hit"]
+        .as_u64()
+        .expect("lines_hit must be a number");
+    assert!(
+        lines_found > 0 && lines_hit > 0,
+        "lcov must report hit lines"
+    );
+    assert!(
+        lines_hit <= lines_found,
+        "hit lines cannot exceed found lines"
+    );
 
     let run_stem = stats_file.file_stem().unwrap().to_str().unwrap();
     let trace_names: Vec<String> = std::fs::read_dir(".ripfuzz/traces")

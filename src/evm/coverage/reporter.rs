@@ -78,6 +78,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use alloy_primitives::{B256, keccak256};
+use serde::{Deserialize, Serialize};
 use solc::{Bytecode, LinkReference, StandardJSONOutput};
 use tracing::{debug, instrument, trace};
 
@@ -338,6 +339,23 @@ fn offset_to_line(content: &str, offset: usize) -> usize {
     line
 }
 
+/// Source-level line and function coverage totals for an `lcov.info` report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LcovSummary {
+    /// Number of source files in the report.
+    pub files: usize,
+    /// Total number of functions across all source files.
+    pub functions_found: usize,
+    /// Number of functions with at least one hit.
+    pub functions_hit: usize,
+    /// Total number of executable lines across all source files.
+    pub lines_found: usize,
+    /// Number of executable lines with at least one hit.
+    pub lines_hit: usize,
+    /// Percentage of executable lines that were hit.
+    pub line_percent: f64,
+}
+
 /// A coverage report in lcov.info format.
 #[derive(Debug, Clone, Default)]
 pub struct CoverageReport {
@@ -359,18 +377,56 @@ struct FileCoverage {
 }
 
 impl CoverageReport {
+    /// Number of source files in the report.
+    pub fn files(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Total number of functions across all source files.
+    pub fn functions_found(&self) -> usize {
+        self.files.iter().map(|file| file.functions.len()).sum()
+    }
+
+    /// Number of functions with at least one hit.
+    pub fn functions_hit(&self) -> usize {
+        self.files
+            .iter()
+            .map(|file| file.functions.iter().filter(|f| f.hits > 0).count())
+            .sum()
+    }
+
+    /// Total number of executable lines across all source files.
+    pub fn lines_found(&self) -> usize {
+        self.files.iter().map(|file| file.line_hits.len()).sum()
+    }
+
+    /// Number of executable lines with at least one hit.
+    pub fn lines_hit(&self) -> usize {
+        self.files
+            .iter()
+            .map(|file| file.line_hits.values().filter(|&&h| h > 0).count())
+            .sum()
+    }
+
     /// Compute the overall line coverage percentage across all files.
     pub fn coverage(&self) -> f64 {
-        let mut total = 0usize;
-        let mut hit = 0usize;
-        for file in &self.files {
-            total += file.line_hits.len();
-            hit += file.line_hits.values().filter(|&&h| h > 0).count();
-        }
-        if total > 0 {
-            (hit as f64 / total as f64) * 100.0
-        } else {
-            0.0
+        self.summary().line_percent
+    }
+
+    /// Summarize the line and function coverage of this report.
+    pub fn summary(&self) -> LcovSummary {
+        let lines_found = self.lines_found();
+        LcovSummary {
+            files: self.files(),
+            functions_found: self.functions_found(),
+            functions_hit: self.functions_hit(),
+            lines_found,
+            lines_hit: self.lines_hit(),
+            line_percent: if lines_found > 0 {
+                (self.lines_hit() as f64 / lines_found as f64) * 100.0
+            } else {
+                0.0
+            },
         }
     }
 }
@@ -962,5 +1018,55 @@ impl CoverageReporter {
         }
 
         CoverageReport { files }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    use super::*;
+
+    fn file(path: impl AsRef<Path>, function_hits: &[u64], line_hits: &[u64]) -> FileCoverage {
+        FileCoverage {
+            path: path.as_ref().to_path_buf(),
+            functions: function_hits
+                .iter()
+                .enumerate()
+                .map(|(index, &hits)| FunctionCoverage {
+                    name: format!("fn{index}"),
+                    line: index + 1,
+                    hits,
+                })
+                .collect(),
+            line_hits: line_hits
+                .iter()
+                .enumerate()
+                .map(|(index, &hits)| (index + 1, hits))
+                .collect::<HashMap<usize, u64>>(),
+        }
+    }
+
+    #[test]
+    fn summary_counts_files_functions_and_lines_across_files() {
+        let report = CoverageReport {
+            files: vec![
+                file("A.sol", &[3, 0], &[1, 0, 2]),
+                file("B.sol", &[0], &[0]),
+            ],
+        };
+
+        assert_eq!(
+            report.summary(),
+            LcovSummary {
+                files: 2,
+                functions_found: 3,
+                functions_hit: 1,
+                lines_found: 4,
+                lines_hit: 2,
+                line_percent: 50.0,
+            }
+        );
     }
 }

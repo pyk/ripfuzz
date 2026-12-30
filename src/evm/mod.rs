@@ -19,8 +19,8 @@ pub use chain::{
 };
 pub use cheatcode::CheatcodeConfig;
 pub use coverage::{
-    CoverageId, CoverageReport, CoverageReporter, CoverageUpdate, CoverageWriter,
-    ExecutionContractCoverage, ExecutionCoverage, SharedCoverage,
+    CoverageId, CoverageReport, CoverageReporter, CoverageSummary, CoverageUpdate, CoverageWriter,
+    ExecutionContractCoverage, ExecutionCoverage, LcovSummary, SharedCoverage,
 };
 pub use forkdb::ForkDBConfig;
 pub use forkdb::MockTransport;

@@ -316,13 +316,15 @@ impl Command {
             );
         }
 
-        // 17. Write the campaign coverage report.
+        // 17. Write the campaign coverage report and snapshot its totals.
         info!("generating coverage report");
+        let coverage_summary = coverage.summary();
         let report = CoverageReporter::new()
             .solc_output(&solc_output)
             .shared_coverage(coverage)
             .base_project_path(&root)
             .build();
+        let lcov_summary = report.summary();
         let coverage_file = CoverageWriter::new(&root)
             .with_run_id(&run)
             .write(&report)?;
@@ -387,6 +389,8 @@ impl Command {
                             .map(|entry| entry.rpc().wait_ns())
                             .sum::<u64>(),
                 ),
+            coverage: coverage_summary,
+            lcov: lcov_summary,
         };
         let stats = Stats::new()
             .with_metadata(metadata)

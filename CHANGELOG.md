@@ -10,6 +10,11 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Added
 
+- `ripfuzz test` statistics now include `metadata.coverage` with the final
+  bytecode-level coverage signals (contracts, edges, depths, reverts, jump
+  edges, hits) and `metadata.lcov` with the source-level totals (files,
+  functions, lines, and line percentage) from the generated coverage report.
+
 ### Changed
 
 - Upgraded solc dependency to v0.3.7

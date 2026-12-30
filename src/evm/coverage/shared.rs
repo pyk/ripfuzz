@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use papaya::HashMap;
+use serde::{Deserialize, Serialize};
 
 use crate::evm::coverage::edge::DEPTH_TRACKED_PCS;
 use crate::evm::coverage::exec::ExecutionCoverage;
@@ -16,6 +17,23 @@ pub struct CoverageUpdate {
     pub new_depths: usize,
     pub new_reverts: usize,
     pub new_jump_edges: usize,
+}
+
+/// Snapshot of the coverage signals accumulated across all runtime contracts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageSummary {
+    /// Number of unique runtime contracts in the coverage map.
+    pub contracts: usize,
+    /// Total number of hit edges across all runtime contracts.
+    pub edges: usize,
+    /// Total number of hit depths across all runtime contracts.
+    pub depths: usize,
+    /// Total number of hit reverts across all runtime contracts.
+    pub reverts: usize,
+    /// Total number of jump edges across all runtime contracts.
+    pub jump_edges: usize,
+    /// Total number of unique coverage hits (edges + jump edges).
+    pub hits: usize,
 }
 
 /// Coverage data for a single contract in the shared global map.
@@ -265,6 +283,18 @@ impl SharedCoverage {
             .sum()
     }
 
+    /// Snapshot every coverage counter for reporting.
+    pub fn summary(&self) -> CoverageSummary {
+        CoverageSummary {
+            contracts: self.contract_count(),
+            edges: self.edge_count(),
+            depths: self.depth_count(),
+            reverts: self.revert_count(),
+            jump_edges: self.jump_count(),
+            hits: self.hit_count(),
+        }
+    }
+
     /// Return the raw edge counts for a contract, if it exists.
     pub fn raw_edge_counts(&self, contract_id: &CoverageId) -> Option<Vec<u64>> {
         let guard = self.inner.contracts.pin();
@@ -382,8 +412,9 @@ impl Default for SharedCoverage {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::B256;
+    use alloy_primitives::{Address, B256};
 
+    use super::CoverageSummary;
     use crate::evm::coverage::exec::{ExecutionContractCoverage, ExecutionCoverage};
     use crate::evm::coverage::id::CoverageId;
 
@@ -545,5 +576,52 @@ mod tests {
                 "all 16 unique jump edges should be discovered"
             );
         });
+    }
+
+    #[test]
+    fn summary_excludes_initcode_and_counts_all_signals() {
+        let shared = SharedCoverage::new();
+        let mut runtime = ExecutionCoverage::new();
+        let mut runtime_contract = ExecutionContractCoverage::new(64);
+        runtime_contract.edges[3] = 1;
+        runtime_contract.edges[7] = 1;
+        runtime_contract.hit_pcs.extend([3, 7]);
+        runtime_contract.depths[3] = (1 << 2) | (1 << 5);
+        runtime_contract.hit_depths.push(3);
+        runtime_contract.reverts[0] = 1 << 10;
+        runtime_contract.hit_reverts.push(0);
+        runtime_contract.jump_edges.insert(0x1234, 1);
+        runtime_contract.jump_edges.insert(0x5678, 1);
+        runtime.contracts.insert(
+            CoverageId::Runtime {
+                address: Address::ZERO,
+                codehash: B256::ZERO,
+            },
+            runtime_contract,
+        );
+
+        let mut initcode = ExecutionCoverage::new();
+        let mut init_contract = ExecutionContractCoverage::new(64);
+        init_contract.edges[0] = 1;
+        init_contract.hit_pcs.push(0);
+        init_contract.is_initcode = true;
+        initcode
+            .contracts
+            .insert(CoverageId::Initcode(B256::ZERO), init_contract);
+
+        shared.merge(&runtime);
+        shared.merge(&initcode);
+
+        assert_eq!(
+            shared.summary(),
+            CoverageSummary {
+                contracts: 1,
+                edges: 2,
+                depths: 2,
+                reverts: 1,
+                jump_edges: 2,
+                hits: 4,
+            }
+        );
     }
 }

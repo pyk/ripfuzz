@@ -3,8 +3,8 @@
 pub use exec::{ExecutionContractCoverage, ExecutionCoverage};
 pub use id::CoverageId;
 pub use inspector::Inspector;
-pub use reporter::{CoverageReport, CoverageReporter};
-pub use shared::{CoverageUpdate, SharedCoverage};
+pub use reporter::{CoverageReport, CoverageReporter, LcovSummary};
+pub use shared::{CoverageSummary, CoverageUpdate, SharedCoverage};
 pub use writer::CoverageWriter;
 
 mod edge;
