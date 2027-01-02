@@ -24,6 +24,7 @@ use std::str::FromStr;
 
 use alloy_primitives::U256;
 use alloy_sol_types::SolError;
+use serde::{Deserialize, Serialize};
 
 use crate::evm::TransactionResult;
 
@@ -38,7 +39,8 @@ pub const REVERT_PREFIX: &str = "REVERT:";
 pub const PANIC_PREFIX: &str = "PANIC:";
 
 /// Which reverts halt a test campaign.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, try_from = "String", into = "String")]
 pub enum StopOnRevert {
     /// Halt on any reverted call, except `BrokenInvariantError` reports.
     Any,
@@ -135,6 +137,20 @@ impl fmt::Display for StopOnRevert {
     }
 }
 
+impl From<StopOnRevert> for String {
+    fn from(filter: StopOnRevert) -> Self {
+        filter.to_string()
+    }
+}
+
+impl TryFrom<String> for StopOnRevert {
+    type Error = String;
+
+    fn try_from(input: String) -> Result<Self, Self::Error> {
+        input.parse()
+    }
+}
+
 impl FromStr for StopOnRevert {
     type Err = String;
 
@@ -161,7 +177,8 @@ impl FromStr for StopOnRevert {
 }
 
 /// Which Solidity panics halt a test campaign.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, try_from = "String", into = "String")]
 pub enum StopOnPanic {
     /// Halt on any `Panic` revert.
     Any,
@@ -256,6 +273,20 @@ impl fmt::Display for StopOnPanic {
             Self::Any => write!(formatter, "any"),
             Self::Code(code) => write!(formatter, "0x{code:02x}"),
         }
+    }
+}
+
+impl From<StopOnPanic> for String {
+    fn from(filter: StopOnPanic) -> Self {
+        filter.to_string()
+    }
+}
+
+impl TryFrom<String> for StopOnPanic {
+    type Error = String;
+
+    fn try_from(input: String) -> Result<Self, Self::Error> {
+        input.parse()
     }
 }
 

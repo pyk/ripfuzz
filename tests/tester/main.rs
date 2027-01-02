@@ -6,3 +6,4 @@ mod harness_validation;
 mod stats;
 mod stop_on_panic;
 mod stop_on_revert;
+mod test_config;

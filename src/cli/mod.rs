@@ -2,6 +2,7 @@
 
 use std::path::{Path, absolute};
 
+pub use crate::config::default_threads;
 pub use harness_id::HarnessId;
 pub use run_id::RunId;
 
@@ -16,17 +17,6 @@ pub mod test;
 
 mod harness_id;
 mod run_id;
-
-/// Default thread count for commands that fuzz across threads.
-///
-/// Uses the available parallelism of the machine so campaigns scale across
-/// all CPU cores by default, falling back to a single thread when the
-/// runtime cannot report it.
-pub fn default_threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-}
 
 /// Render an artifact path relative to the project root for logging.
 ///

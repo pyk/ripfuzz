@@ -108,7 +108,7 @@ ripfuzz test src/VaultHarness.sol:VaultHarness
 
 # Common options (same as `ripfuzz max`)
 ripfuzz test src/VaultHarness.sol:VaultHarness \
-  --max-runs 50000 \
+  --max-fuzz-runs 50000 \
   --max-calls 32 \
   --threads 8 \
   --timeout 300 \
@@ -118,18 +118,33 @@ ripfuzz test src/VaultHarness.sol:VaultHarness \
 
 Key flags:
 
-| Flag               | Default           | Meaning                                            |
-| :----------------- | :---------------- | :------------------------------------------------- |
-| `--max-runs`       | `256`             | Total sequences fuzzed across all threads          |
-| `--max-calls`      | `8`               | Max handler calls per sequence                     |
-| `--threads`        | `1`               | Parallel fuzzer workers                            |
-| `--timeout`        | none              | Wall-clock timeout for fuzzing                     |
-| `--max-failures`   | `256`             | Distinct broken invariants to collect              |
-| `--corpus-dir`     | `.ripfuzz/corpus` | Where interesting sequences are persisted          |
-| `--stop-on-revert` | none              | Stop on the first revert, optionally filtered by a |
-|                    |                   | `0x`-prefixed 4-byte selector (e.g. `0xaa9a98df`)  |
-| `--stop-on-panic`  | none              | Stop on the first Solidity panic, optionally       |
-|                    |                   | filtered by code (e.g. `0x01` for assertions)      |
+| Flag                | Default           | Meaning                                            |
+| :------------------ | :---------------- | :------------------------------------------------- |
+| `--threads`         | available cores   | Parallel fuzzer workers                            |
+| `--max-fuzz-runs`   | `100000`          | Total sequences fuzzed across all threads          |
+| `--max-shrink-runs` | `10000`           | Total shrink attempts across all threads           |
+| `--max-calls`       | `8`               | Max handler calls per sequence                     |
+| `--timeout`         | none              | Wall-clock timeout for fuzzing                     |
+| `--max-failures`    | `256`             | Distinct broken invariants to collect              |
+| `--corpus-dir`      | `.ripfuzz/corpus` | Where interesting sequences are persisted          |
+| `--stop-on-revert`  | none              | Stop on the first revert, optionally filtered by a |
+|                     |                   | `0x`-prefixed 4-byte selector (e.g. `0xaa9a98df`)  |
+| `--stop-on-panic`   | none              | Stop on the first Solidity panic, optionally       |
+|                     |                   | filtered by code (e.g. `0x01` for assertions)      |
+
+## Configuration
+
+Campaign options can also be set under `[test]` in `ripfuzz.toml`:
+
+```toml
+[test]
+max_fuzz_runs = 50000
+max_calls = 32
+stop_on_panic = "0x01"
+```
+
+CLI flags override the matching config values, which override the built-in
+defaults. See [Test Configuration](../config/test.md) for the full reference.
 
 Stop on the first revert when unexpected reverts need debugging. Without a
 value, any reverted handler or invariant call stops the campaign, except
@@ -206,6 +221,8 @@ What to look at:
 
 ## See also
 
+- [Test Configuration](../config/test.md): the `[test]` section of
+  `ripfuzz.toml`
 - [Harness Contract Reference](../harness-contract.md): full harness model,
   handlers, setup, summary, cheatcodes
 - [Fork Mode](../fork-mode.md): multi-fork isolation and harness storage

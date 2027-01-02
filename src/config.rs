@@ -9,6 +9,34 @@ use serde::{Deserialize, Serialize};
 use solc::EvmVersion;
 use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
 
+use crate::tester::{StopOnPanic, StopOnRevert};
+
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+fn default_max_fuzz_runs() -> u64 {
+    100_000
+}
+
+fn default_max_shrink_runs() -> u64 {
+    10_000
+}
+
+fn default_max_calls() -> usize {
+    8
+}
+
+fn default_max_failures() -> usize {
+    256
+}
+
+fn default_corpus_dir() -> PathBuf {
+    PathBuf::from(".ripfuzz/corpus")
+}
+
 fn default_out() -> PathBuf {
     PathBuf::from(".ripfuzz/solc")
 }
@@ -32,6 +60,10 @@ fn default_optimizer_runs() -> usize {
 pub struct Config {
     /// Solc compiler configuration.
     pub solc: SolcConfig,
+
+    /// `ripfuzz test` campaign configuration.
+    #[serde(default)]
+    pub test: TestConfig,
 
     /// Fetched dependencies keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -115,6 +147,66 @@ pub struct SolcConfig {
     pub remappings: Vec<String>,
 }
 
+/// Test section of `ripfuzz.toml`.
+///
+/// CLI flags on `ripfuzz test` override these values.
+///
+/// ```toml
+/// [test]
+/// threads = 8
+/// max_fuzz_runs = 50000
+/// max_shrink_runs = 10000
+/// max_calls = 32
+/// timeout = 300
+/// max_failures = 64
+/// stop_on_revert = "0xaa9a98df"
+/// stop_on_panic = "0x01"
+/// corpus_dir = ".ripfuzz/corpus"
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestConfig {
+    /// Number of threads to utilize. Defaults to the available parallelism.
+    #[serde(default = "default_threads")]
+    pub threads: usize,
+
+    /// Maximum number of sequences to fuzz, split across all threads.
+    /// Defaults to `100000`.
+    #[serde(default = "default_max_fuzz_runs")]
+    pub max_fuzz_runs: u64,
+
+    /// Maximum number of shrink attempts, split across all threads.
+    /// Defaults to `10000`.
+    #[serde(default = "default_max_shrink_runs")]
+    pub max_shrink_runs: u64,
+
+    /// Maximum number of handler calls per sequence. Defaults to `8`.
+    #[serde(default = "default_max_calls")]
+    pub max_calls: usize,
+
+    /// Stop fuzzing after this many seconds. Defaults to no timeout.
+    #[serde(default)]
+    pub timeout: Option<u64>,
+
+    /// Stop fuzzing after this many distinct broken invariants. Defaults to `256`.
+    #[serde(default = "default_max_failures")]
+    pub max_failures: usize,
+
+    /// Stop fuzzing on the first reverted call, optionally filtered by a
+    /// `0x`-prefixed 4-byte selector. Accepts `any` or a selector string.
+    #[serde(default)]
+    pub stop_on_revert: Option<StopOnRevert>,
+
+    /// Stop fuzzing on the first panicking call, optionally filtered by a
+    /// panic code in decimal or `0x`-prefixed hex. Accepts `any` or a code.
+    #[serde(default)]
+    pub stop_on_panic: Option<StopOnPanic>,
+
+    /// Directory to load and save the corpus. Defaults to `.ripfuzz/corpus`.
+    #[serde(default = "default_corpus_dir")]
+    pub corpus_dir: PathBuf,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self::new()
@@ -125,6 +217,7 @@ impl Config {
     pub fn new() -> Self {
         Self {
             solc: SolcConfig::new(),
+            test: TestConfig::new(),
             dependencies: BTreeMap::new(),
             root: PathBuf::from("."),
         }
@@ -246,6 +339,28 @@ impl Default for SolcConfig {
     }
 }
 
+impl TestConfig {
+    pub fn new() -> Self {
+        Self {
+            threads: default_threads(),
+            max_fuzz_runs: default_max_fuzz_runs(),
+            max_shrink_runs: default_max_shrink_runs(),
+            max_calls: default_max_calls(),
+            timeout: None,
+            max_failures: default_max_failures(),
+            stop_on_revert: None,
+            stop_on_panic: None,
+            corpus_dir: default_corpus_dir(),
+        }
+    }
+}
+
+impl Default for TestConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -303,6 +418,7 @@ mod tests {
                     show_warning: false,
                     remappings: Vec::new(),
                 },
+                test: TestConfig::new(),
                 dependencies: BTreeMap::new(),
                 root: PathBuf::from(""),
             }
@@ -342,6 +458,67 @@ remappings = [
                 "@openzeppelin/=lib/openzeppelin-contracts/".to_owned(),
                 "@uniswap/=node_modules/@uniswap/".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn parse_full_test_config() {
+        let config = Config::parse(
+            r#"
+[solc]
+version = "0.8.36"
+
+[test]
+threads = 8
+max_fuzz_runs = 50000
+max_shrink_runs = 2000
+max_calls = 32
+timeout = 300
+max_failures = 64
+stop_on_revert = "0xaa9a98df"
+stop_on_panic = "0x01"
+corpus_dir = "corpus"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.test,
+            TestConfig {
+                threads: 8,
+                max_fuzz_runs: 50_000,
+                max_shrink_runs: 2_000,
+                max_calls: 32,
+                timeout: Some(300),
+                max_failures: 64,
+                stop_on_revert: Some(StopOnRevert::Selector([0xaa, 0x9a, 0x98, 0xdf])),
+                stop_on_panic: Some("0x01".parse().unwrap()),
+                corpus_dir: PathBuf::from("corpus"),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_rejects_unknown_test_fields() {
+        let err = Config::parse("[solc]\nversion = \"0.8.36\"\n[test]\nfoo = 1\n").unwrap_err();
+
+        assert_eq!(err.to_string(), "failed to parse config");
+        assert_eq!(
+            err.root_cause().to_string(),
+            "TOML parse error at line 4, column 1\n  |\n4 | foo = 1\n  | ^^^\nunknown field `foo`, expected one of `threads`, `max_fuzz_runs`, `max_shrink_runs`, `max_calls`, `timeout`, `max_failures`, `stop_on_revert`, `stop_on_panic`, `corpus_dir`\n"
+        );
+    }
+
+    #[test]
+    fn parse_rejects_invalid_stop_on_revert() {
+        let err =
+            Config::parse("[solc]\nversion = \"0.8.36\"\n[test]\nstop_on_revert = \"nope\"\n")
+                .unwrap_err();
+
+        assert_eq!(err.to_string(), "failed to parse config");
+        assert_eq!(
+            err.root_cause().to_string(),
+            "TOML parse error at line 4, column 18\n  |\n4 | stop_on_revert = \"nope\"\n  |                  ^^^^^^\nstop on revert must be `any` or a `0x`-prefixed 4-byte selector like `0xaa9a98df`, got `nope`\n"
         );
     }
 

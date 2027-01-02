@@ -10,6 +10,12 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Added
 
+- `ripfuzz.toml` now supports a `[test]` section for `ripfuzz test` campaign
+  options (`threads`, `max_fuzz_runs`, `max_shrink_runs`, `max_calls`,
+  `timeout`, `max_failures`, `stop_on_revert`, `stop_on_panic`, and
+  `corpus_dir`). CLI flags override the config values, which override the
+  built-in defaults.
+
 - `ripfuzz test` statistics now include `metadata.coverage` with the final
   bytecode-level coverage signals (contracts, edges, depths, reverts, jump
   edges, hits) and `metadata.lcov` with the source-level totals (files,

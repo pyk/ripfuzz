@@ -10,7 +10,7 @@ use tracing::{error, info, warn};
 
 use crate::cli::{HarnessId, RunId, display_path};
 use crate::compilers::solc::Solc;
-use crate::config::Config;
+use crate::config::{Config, TestConfig};
 use crate::evm::{
     Chain, ChainConfig, CoverageReporter, CoverageWriter, ExecutionTraceWriter, ForkDBConfig,
     SetupInput, SharedCoverage, TraceContext, Transaction,
@@ -38,33 +38,46 @@ pub struct Command {
     pub root: PathBuf,
 
     /// Number of threads to utilize.
-    #[arg(long, default_value_t = crate::cli::default_threads(), value_name = "THREADS")]
-    pub threads: usize,
+    ///
+    /// Defaults to `test.threads` in `ripfuzz.toml`, or available parallelism.
+    #[arg(long, value_name = "THREADS")]
+    pub threads: Option<usize>,
 
     /// Maximum number of sequences to fuzz, split across all threads.
-    #[arg(long, default_value_t = 100_000, value_name = "RUNS")]
-    pub max_fuzz_runs: u64,
+    ///
+    /// Defaults to `test.max_fuzz_runs` in `ripfuzz.toml`, or `100000`.
+    #[arg(long, value_name = "RUNS")]
+    pub max_fuzz_runs: Option<u64>,
 
     /// Maximum number of shrink attempts, split across all threads.
-    #[arg(long, default_value_t = 10_000, value_name = "RUNS")]
-    pub max_shrink_runs: u64,
+    ///
+    /// Defaults to `test.max_shrink_runs` in `ripfuzz.toml`, or `10000`.
+    #[arg(long, value_name = "RUNS")]
+    pub max_shrink_runs: Option<u64>,
 
     /// Maximum number of handler calls per sequence.
-    #[arg(long, default_value_t = 8, value_name = "COUNT")]
-    pub max_calls: usize,
+    ///
+    /// Defaults to `test.max_calls` in `ripfuzz.toml`, or `8`.
+    #[arg(long, value_name = "COUNT")]
+    pub max_calls: Option<usize>,
 
     /// Stop fuzzing after this many seconds.
+    ///
+    /// Defaults to `test.timeout` in `ripfuzz.toml`, or no timeout.
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<u64>,
 
     /// Stop fuzzing after this many distinct broken invariants.
-    #[arg(long, default_value_t = 256, value_name = "COUNT")]
-    pub max_failures: usize,
+    ///
+    /// Defaults to `test.max_failures` in `ripfuzz.toml`, or `256`.
+    #[arg(long, value_name = "COUNT")]
+    pub max_failures: Option<usize>,
 
     /// Stop fuzzing on the first reverted call.
     ///
     /// Without a value, any revert stops the campaign. With a `0x`-prefixed
     /// 4-byte selector, only reverts starting with that selector stop it.
+    /// Defaults to `test.stop_on_revert` in `ripfuzz.toml`.
     #[arg(long, num_args = 0..=1, default_missing_value = "any", value_name = "SELECTOR")]
     pub stop_on_revert: Option<StopOnRevert>,
 
@@ -72,13 +85,16 @@ pub struct Command {
     ///
     /// Without a value, any Solidity panic stops the campaign. With a panic
     /// code in decimal or `0x`-prefixed hex, only panics with that code stop
-    /// it (e.g. `0x01` for failed assertions).
+    /// it (e.g. `0x01` for failed assertions). Defaults to
+    /// `test.stop_on_panic` in `ripfuzz.toml`.
     #[arg(long, num_args = 0..=1, default_missing_value = "any", value_name = "CODE")]
     pub stop_on_panic: Option<StopOnPanic>,
 
     /// Directory to load and save the corpus.
-    #[arg(long, default_value = ".ripfuzz/corpus", value_name = "PATH")]
-    pub corpus_dir: PathBuf,
+    ///
+    /// Defaults to `test.corpus_dir` in `ripfuzz.toml`, or `.ripfuzz/corpus`.
+    #[arg(long, value_name = "PATH")]
+    pub corpus_dir: Option<PathBuf>,
 
     /// Suppress terminal log output.
     #[arg(short = 'q', long)]
@@ -90,6 +106,38 @@ pub struct Command {
 }
 
 impl Command {
+    fn resolved(&self, config: &Config) -> TestConfig {
+        let mut options = config.test.clone();
+        if let Some(threads) = self.threads {
+            options.threads = threads;
+        }
+        if let Some(max_fuzz_runs) = self.max_fuzz_runs {
+            options.max_fuzz_runs = max_fuzz_runs;
+        }
+        if let Some(max_shrink_runs) = self.max_shrink_runs {
+            options.max_shrink_runs = max_shrink_runs;
+        }
+        if let Some(max_calls) = self.max_calls {
+            options.max_calls = max_calls;
+        }
+        if self.timeout.is_some() {
+            options.timeout = self.timeout;
+        }
+        if let Some(max_failures) = self.max_failures {
+            options.max_failures = max_failures;
+        }
+        if self.stop_on_revert.is_some() {
+            options.stop_on_revert = self.stop_on_revert;
+        }
+        if self.stop_on_panic.is_some() {
+            options.stop_on_panic = self.stop_on_panic;
+        }
+        if let Some(corpus_dir) = &self.corpus_dir {
+            options.corpus_dir = corpus_dir.clone();
+        }
+        options
+    }
+
     /// Run the `test` command and return the shrunk broken invariants.
     pub fn run(&self) -> Result<Vec<BrokenInvariant>> {
         // 1. Mint the run id shared by every per-run artifact, then initialize
@@ -104,9 +152,11 @@ impl Command {
             .with_run_id(&run)
             .init()?;
 
-        // 2. Load configuration relative to the project root.
+        // 2. Load configuration relative to the project root and apply CLI
+        //    overrides on top of the `[test]` section.
         let root = self.root.clone();
         let config = Config::new().with_root(&root).load(&self.config)?;
+        let options = self.resolved(&config);
 
         // 3. Compile the harness via Solc relative to the project root.
         let remappings = config.compile_remappings();
@@ -203,7 +253,7 @@ impl Command {
         //     generation.
         let corpus = Corpus::new()
             .with_root(&root)
-            .with_dir(&self.corpus_dir)
+            .with_dir(&options.corpus_dir)
             .with_harness(&self.harness)
             .with_handlers(test_harness.handlers().to_vec())
             .with_solc_output(&solc_output);
@@ -230,7 +280,7 @@ impl Command {
 
         // 12. Fuzz for broken invariants within the stop conditions.
         let fuzz_started = Instant::now();
-        let shared_broken_invariants = SharedBrokenInvariants::new(self.max_failures);
+        let shared_broken_invariants = SharedBrokenInvariants::new(options.max_failures);
         let fuzzer = Fuzzer::new()
             .with_chain(chain.clone())
             .with_target(address)
@@ -240,12 +290,12 @@ impl Command {
             .with_corpus(corpus.clone())
             .with_coverage(coverage.clone())
             .with_broken_invariants(shared_broken_invariants)
-            .with_threads(self.threads)
-            .with_max_runs(self.max_fuzz_runs)
-            .with_max_calls(self.max_calls)
-            .with_timeout(self.timeout.map(Duration::from_secs))
-            .with_stop_on_revert(self.stop_on_revert)
-            .with_stop_on_panic(self.stop_on_panic)
+            .with_threads(options.threads)
+            .with_max_runs(options.max_fuzz_runs)
+            .with_max_calls(options.max_calls)
+            .with_timeout(options.timeout.map(Duration::from_secs))
+            .with_stop_on_revert(options.stop_on_revert)
+            .with_stop_on_panic(options.stop_on_panic)
             .with_seed(seed);
         let output = match fuzzer.run() {
             Ok(output) => output,
@@ -268,9 +318,9 @@ impl Command {
                 .with_chain(chain.clone())
                 .with_target(address)
                 .with_deployer(deployer)
-                .with_threads(self.threads)
-                .with_max_runs(self.max_shrink_runs)
-                .with_timeout(self.timeout.map(Duration::from_secs))
+                .with_threads(options.threads)
+                .with_max_runs(options.max_shrink_runs)
+                .with_timeout(options.timeout.map(Duration::from_secs))
                 .with_seed(seed)
                 .shrink(&broken_invariants)?;
         }
@@ -355,10 +405,10 @@ impl Command {
             address: address.to_string(),
             chain_id: chain.cfg_env().chain_id,
             seed,
-            threads: self.threads,
-            max_runs: self.max_fuzz_runs,
-            max_calls: self.max_calls,
-            timeout_secs: self.timeout,
+            threads: options.threads,
+            max_runs: options.max_fuzz_runs,
+            max_calls: options.max_calls,
+            timeout_secs: options.timeout,
             duration_secs: fuzz_duration.as_secs_f64(),
             total_sequences: output.runs,
             total_handler_calls: handler_entries.iter().map(|entry| entry.calls()).sum(),
