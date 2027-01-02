@@ -223,7 +223,9 @@ impl<'a> RandomValueGenerator<'a> {
         }
 
         let mut word = [0u8; 32];
-        self.rng.fill(&mut word);
+        // Only the first `size` bytes hold the value, the rest must remain
+        // zero because Solidity rejects non-zero `bytesN` padding in calldata.
+        self.rng.fill(&mut word[..size]);
         FixedBytes::from(word)
     }
 

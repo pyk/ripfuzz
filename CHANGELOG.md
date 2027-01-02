@@ -27,6 +27,12 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 
 ### Fixed
 
+- `ripfuzz test` now generates valid `bytes1` through `bytes31` handler inputs
+  with zero trailing padding. Previously uniformly random fixed-bytes values
+  filled all 32 bytes of the ABI word, so Solidity's ABI decoder reverted with
+  empty data before the handler body ran and reported `REVERT:empty` under
+  `--stop-on-revert`.
+
 ## [0.9.8] - 2026-12-28
 
 ### Added
